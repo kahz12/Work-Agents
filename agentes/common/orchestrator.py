@@ -429,8 +429,10 @@ class _MetricsAccumulator:
                          {"file": fp, "line": line, "level": level, "message": f"[{cat}] {msg}", "rule_id": "PERF"})]
         self.perf_findings.extend(file_perf)
         # Performance findings are recorded as MEDIUM in the pipeline: they guide, never block.
-        self.perf_items.extend({"file": fp, "line": line, "level": "MEDIUM", "message": f"[{cat}] {msg}", "rule_id": "PERF"}
-                               for line, cat, _, msg in file_perf)
+        # A LOW one (open() of a local file in a coroutine) stays LOW.
+        self.perf_items.extend({"file": fp, "line": line, "level": "LOW" if level == "LOW" else "MEDIUM",
+                                "message": f"[{cat}] {msg}", "rule_id": "PERF"}
+                               for line, cat, level, msg in file_perf)
         return file_perf
 
     def _add_solid(self, fp: str, solid: List[Tuple[int, str, str, str]]) -> List[Tuple[int, str, str, str]]:

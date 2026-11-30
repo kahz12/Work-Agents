@@ -1718,10 +1718,14 @@ Regla: `SYSTEMD`. Se ignoran las líneas comentadas: una directiva comentada no 
 |--------------------|--------------------|---------------------------------------|
 | `NoNewPrivileges`  | `true`             | HIGH                                  |
 | `ProtectSystem`    | cualquiera activo (`strict`, `full`, `true`) | MEDIUM         |
-| `ProtectHome`      | `true`             | MEDIUM                                |
-| `PrivateTmp`       | `true`             | LOW                                   |
+| `ProtectHome`      | `true`, `read-only` o `tmpfs` | MEDIUM                     |
+| `PrivateTmp`       | `true` o `disconnected` | LOW                              |
 
-Se considera desactivada con `false`, `no`, `off`, `0` o vacía.
+`true` vale en cualquiera de las formas que acepta systemd: `true`, `yes`, `on` o `1`.
+`ProtectHome=read-only` y `tmpfs` son ajustes deliberados (un servicio que vive en `/home` no
+puede usar `true`) y no se marcan. Se considera desactivada con `false`, `no`, `off`, `0` o
+vacía, y también con un valor que systemd no reconoce (por ejemplo `ture`), porque systemd lo
+ignora.
 
 ### YAML y Kubernetes
 

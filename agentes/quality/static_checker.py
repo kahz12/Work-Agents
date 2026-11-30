@@ -8,6 +8,7 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ..common.imports import ImportMap, attr_chain
+from ..common.secret_values import looks_like_prose
 
 
 def _is_test_file(filepath: str) -> bool:
@@ -80,6 +81,26 @@ def _uses_name(body: List[ast.stmt], name: Optional[str]) -> bool:
     )
 
 
+# Calls whose result is safe to splice into SQL text: numbers, and identifier quoting.
+_SQL_NUMERIC_CALLS = frozenset({"int", "float", "len", "bool"})
+_SQL_QUOTING_WORDS = ("quote", "escape")
+
+
+def _is_sql_safe_piece(node: ast.AST) -> bool:
+    """
+    A value that cannot carry SQL syntax: a constant, a number from int()/float()/len(), or the
+    result of a quoting helper (sqlite's _quote_ident, psycopg's quote_ident, a project's
+    escape_identifier), which exists precisely to make an identifier safe to splice.
+    """
+    if isinstance(node, ast.Constant):
+        return True
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name in _SQL_NUMERIC_CALLS or any(word in name.lower() for word in _SQL_QUOTING_WORDS)
+
+
 def _sql_construction(node: ast.AST) -> Optional[str]:
     """How a SQL statement was assembled by hand, or None for a literal or a plain variable."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -87,6 +108,10 @@ def _sql_construction(node: ast.AST) -> Optional[str]:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
         return "dynamic formatting (%)"
     if isinstance(node, ast.JoinedStr):
+        # f"SELECT * FROM {_quote_ident(t)} LIMIT {int(n)}" splices only safe pieces.
+        pieces = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
+        if all(_is_sql_safe_piece(p) for p in pieces):
+            return None
         return "f-string"
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         return "dynamic formatting (.format)"
@@ -502,9 +527,35 @@ def _attr_sql(state: AnalysisState, node: ast.Call, attr: str, owner: Optional[s
     if not (attr in ("execute", "executemany") and node.args):
         return False
     how = _sql_construction(node.args[0])
-    if how:
+    if not how:
+        return True
+    if _binds_parameters(node):
+        # The author already binds the values; what is spliced is usually a column or table
+        # name. Still worth a look (dict keys from a request would be injectable), but it is
+        # not the classic value-in-the-string injection.
+        state.issue(node.lineno, "MEDIUM",
+                    f"Possible SQL injection: {how} in execute(), although the values are bound as "
+                    "parameters. Check that the spliced names do not come from user input.")
+    else:
         state.issue(node.lineno, "HIGH", f"Possible SQL injection: {how} in execute().")
     return True
+
+
+# Keyword names DB-API drivers use for the bound values (sqlite3, psycopg, MySQLdb...).
+_SQL_PARAMETER_KEYWORDS = frozenset({"parameters", "params", "args", "vars"})
+
+
+def _binds_parameters(node: ast.Call) -> bool:
+    """execute(sql, values) with values that are not an empty literal."""
+    values: Optional[ast.AST] = node.args[1] if len(node.args) > 1 else next(
+        (kw.value for kw in node.keywords if kw.arg in _SQL_PARAMETER_KEYWORDS), None)
+    if values is None:
+        return False
+    if isinstance(values, (ast.Tuple, ast.List)):
+        return bool(values.elts)
+    if isinstance(values, ast.Dict):
+        return bool(values.keys)
+    return not (isinstance(values, ast.Constant) and values.value is None)
 
 
 def _attr_jinja(state: AnalysisState, node: ast.Call, attr: str, owner: Optional[str]) -> bool:
@@ -547,15 +598,20 @@ def _names_a_secret(name: str) -> bool:
     low = name.lower()
     if low.endswith(FIELD_NAME_SUFFIXES):
         return False
+    # 'tokenize' and 'tokenizer' name a text splitter (SQLite FTS5, NLP), not a credential.
+    low = low.replace("tokeniz", "").replace("tokenis", "")
     return any(k in low for k in SECRET_NAME_HINTS)
 
 
-def _is_real_secret_value(node: Optional[ast.AST]) -> bool:
-    """A string constant long enough to be a credential that is not an obvious placeholder."""
+def _is_real_secret_value(node: Optional[ast.AST], name: str = "") -> bool:
+    """
+    A string constant long enough to be a credential that is not an obvious placeholder, nor
+    prose: {"HASS_TOKEN": "Home Assistant (smart home)"} maps a variable to its description.
+    """
     if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
         return False
     val = node.value.strip()
-    if len(val) < 8:
+    if len(val) < 8 or looks_like_prose(val, name):
         return False
     low = val.lower()
     if any(low.startswith(r) or low == r for r in _PLACEHOLDERS):
@@ -599,7 +655,7 @@ def _check_secret_target(state: AnalysisState, target: ast.AST, value: Optional[
     name = target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else None
     if not name:
         return
-    if not state.is_test and _names_a_secret(name) and _is_real_secret_value(value):
+    if not state.is_test and _names_a_secret(name) and _is_real_secret_value(value, name):
         state.issue(lineno, "HIGH", f"Possible hardcoded secret in '{name}'.")
     elif _names_sensitive_random(name) and _uses_insecure_random(value):
         state.issue(lineno, "HIGH", "The 'random' module is used to generate sensitive material; use 'secrets' instead.")
@@ -622,13 +678,14 @@ def _rule_secret_in_dict(state: AnalysisState, node: ast.Dict) -> None:
         return
     for key, value in zip(node.keys, node.values):
         if isinstance(key, ast.Constant) and isinstance(key.value, str) \
-                and _names_a_secret(key.value) and _is_real_secret_value(value):
+                and _names_a_secret(key.value) and _is_real_secret_value(value, key.value):
             state.issue(node.lineno, "HIGH", f"Possible hardcoded secret in key '{key.value}'.")
 
 
 def _rule_secret_in_keyword(state: AnalysisState, node: ast.keyword) -> None:
     """Keyword arguments (connect(password="...")): the secret goes straight into the call."""
-    if not state.is_test and node.arg and _names_a_secret(node.arg) and _is_real_secret_value(node.value):
+    if not state.is_test and node.arg and _names_a_secret(node.arg) \
+            and _is_real_secret_value(node.value, node.arg):
         state.issue(getattr(node.value, "lineno", 0), "HIGH", f"Possible hardcoded secret in argument '{node.arg}'.")
 
 
@@ -698,8 +755,11 @@ class CodeQualityChecker(ast.NodeVisitor):
 
 
 # In tests, assert (B101) and sample passwords (B105 to B107) are expected, and the AST engine
-# does not flag them in test files either.
-_BANDIT_SKIPPED_IN_TESTS = frozenset({"B101", "B105", "B106", "B107"})
+# does not flag them in test files either. So are fixtures that only look risky out of context:
+# fixed paths under /tmp as test data (B108), urlopen() against a local test server (B310) and
+# binding to 0.0.0.0 in a container test (B104). None of it ships, and Bandit's own advice is to
+# exclude tests from these checks.
+_BANDIT_SKIPPED_IN_TESTS = frozenset({"B101", "B104", "B105", "B106", "B107", "B108", "B310"})
 
 
 def _run_bandit(command: List[str], chunk: List[str]) -> Optional[Dict[str, Any]]:

@@ -190,6 +190,7 @@ _PerfFinding = Tuple[int, str, str, str]
 _BIG_O = "HIGH IMPACT - BIG-O COMPLEXITY"
 _MEMORY = "MEDIUM IMPACT - MEMORY FOOTPRINT"
 _BLOCKING_IO = "HIGH IMPACT - BLOCKING I/O"
+_LOCAL_FILE_IO = "LOW IMPACT - BLOCKING I/O"
 _URLOPEN_CHAINS = ("urlopen", "urllib.request.urlopen")
 
 
@@ -260,10 +261,21 @@ def _blocking_call_name(func: ast.AST, chain: str) -> str:
 
 
 def _blocking_in_async_findings(node: ast.Call, chain: str) -> List[_PerfFinding]:
-    """Synchronous I/O or waiting inside a coroutine stalls the whole asyncio scheduler."""
+    """
+    Synchronous I/O or waiting inside a coroutine stalls the whole asyncio scheduler.
+
+    Sleeping and network calls wait for as long as the other side takes, so they are HIGH.
+    open() on a local file returns in microseconds; only reading a large file, or a slow disk
+    (SD card, network mount), holds the loop for long, so it is reported as LOW with that caveat.
+    """
     name = _blocking_call_name(node.func, chain)
     if not name:
         return []
+    if name == "open()":
+        return [(node.lineno, _LOCAL_FILE_IO, "LOW",
+                 "Synchronous 'open()' inside 'async def'. Opening a small local file is fast, "
+                 "but reading a large one, or a file on a slow disk or a network mount, blocks "
+                 "the event loop: use asyncio.to_thread() or aiofiles there.")]
     return [(node.lineno, _BLOCKING_IO, "HIGH",
              f"Blocking synchronous call '{name}' inside 'async def' freezes the event loop. "
              "Use asyncio.sleep, httpx.AsyncClient, aiofiles or asyncio.to_thread().")]

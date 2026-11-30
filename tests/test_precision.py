@@ -922,6 +922,20 @@ def test_bandit_ignores_asserts_and_sample_passwords_in_tests(tmp_path, monkeypa
     assert analyzer._analyze_batch_with_bandit([path]) == {path: [(5, "CRITICAL", "[bandit] text B602")]}
 
 
+def test_bandit_ignores_test_fixtures_in_tests_but_not_in_code(tmp_path, monkeypatch):
+    # /tmp paths as test data, urlopen() to a local server and 0.0.0.0 in a container test.
+    codes = ("B104", "B108", "B310", "B602")
+    for name in ("test_io.py", "io_mod.py"):
+        (tmp_path / name).touch()
+    test_path, code_path = str(tmp_path / "test_io.py"), str(tmp_path / "io_mod.py")
+    results = [_bandit_result(p, code, line=n) for p in (test_path, code_path)
+               for n, code in enumerate(codes, 1)]
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": results}))
+    batch = analyzer._analyze_batch_with_bandit([test_path, code_path])
+    assert [line for line, _, _ in batch[test_path]] == [4]           # only the shell call
+    assert [line for line, _, _ in batch[code_path]] == [1, 2, 3, 4]  # application code keeps all
+
+
 def test_bandit_returns_paths_exactly_as_requested(tmp_path, monkeypatch):
     real = tmp_path / "real.py"
     real.write_text("x = 1\n", encoding="utf-8")

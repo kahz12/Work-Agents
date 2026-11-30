@@ -87,23 +87,36 @@ WantedBy=multi-user.target
         # Values systemd treats as "off". An empty assignment resets the directive to its
         # default, which for these directives means no protection.
         disabled_values = {"false", "no", "off", "0", ""}
+        # systemd parses booleans with parse_boolean(): yes/true/on/1 all mean "on". Comparing
+        # against the literal "true" flagged 'NoNewPrivileges=yes' as unprotected.
+        true_values = {"true", "yes", "on", "1"}
         essential_directives = [
-            # (directive, required value or None for "any enabling value", level, why it matters)
-            ("NoNewPrivileges", "true", "HIGH", "It prevents privilege escalation through setuid binaries."),
-            ("ProtectSystem", None, "MEDIUM", "It protects system files (/usr, /boot, /etc) against writes."),
-            ("ProtectHome", "true", "MEDIUM", "It isolates users' home directories."),
-            ("PrivateTmp", "true", "LOW", "It isolates the temporary files directory /tmp."),
+            # (directive, values that enable the protection, level, why it matters)
+            ("NoNewPrivileges", true_values, "HIGH",
+             "It prevents privilege escalation through setuid binaries."),
+            ("ProtectSystem", true_values | {"full", "strict"}, "MEDIUM",
+             "It protects system files (/usr, /boot, /etc) against writes."),
+            # read-only and tmpfs are deliberate settings, not mistakes: a service that lives
+            # in a home directory cannot run with ProtectHome=true, which hides /home entirely.
+            ("ProtectHome", true_values | {"read-only", "tmpfs"}, "MEDIUM",
+             "It isolates users' home directories."),
+            # 'disconnected' (systemd 257+) is a private /tmp without the /var/tmp link.
+            ("PrivateTmp", true_values | {"disconnected"}, "LOW",
+             "It isolates the temporary files directory /tmp."),
         ]
 
-        for key, expected, level, reason in essential_directives:
+        for key, enabling, level, reason in essential_directives:
             current = active.get(key)
             if current is None:
                 findings.append((key, level, f"Missing isolation directive '{key}='. {reason}"))
             elif current in disabled_values:
                 shown = current or "empty"
                 findings.append((key, level, f"'{key}={shown}' disables the protection. {reason}"))
-            elif expected is not None and current != expected:
-                findings.append((key, level, f"'{key}={current}' is not '{expected}'. {reason}"))
+            elif current not in enabling:
+                # systemd ignores a value it cannot parse, so the directive enforces nothing.
+                valid = ", ".join(sorted(enabling - true_values) + ["true"])
+                findings.append((key, level, f"'{key}={current}' is not a value systemd accepts "
+                                             f"(valid: {valid}). {reason}"))
 
         if not findings:
             findings.append(("SYSTEMD", "OK", "The service file has the essential isolation directives."))

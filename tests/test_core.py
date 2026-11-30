@@ -268,6 +268,38 @@ def test_systemd_commented_or_disabled_directives_do_not_count(tmp_path):
     assert not clean(complete.replace("NoNewPrivileges=true", "NoNewPrivileges=no"))
 
 
+def test_systemd_accepts_every_boolean_spelling_and_partial_modes(tmp_path):
+    """systemd reads yes/on/1 as true; ProtectHome=read-only|tmpfs are deliberate, valid settings."""
+    from agentes.hardening.service_hardening import ServiceHardening
+
+    def audit(body):
+        p = tmp_path / (str(abs(hash(body))) + ".service")
+        p.write_text("[Service]\n" + body, encoding="utf-8")
+        return ServiceHardening.audit_systemd_service(str(p))
+
+    for word in ("true", "yes", "on", "1", "YES"):
+        body = (f"NoNewPrivileges={word}\nProtectSystem={word}\nProtectHome={word}\n"
+                f"PrivateTmp={word}\n")
+        assert audit(body)[0][1] == "OK", word
+    # A service that lives in /home/<user> cannot use ProtectHome=true.
+    for mode in ("read-only", "tmpfs"):
+        body = f"NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome={mode}\nPrivateTmp=yes\n"
+        assert audit(body)[0][1] == "OK", mode
+    assert audit("NoNewPrivileges=yes\nProtectSystem=full\nProtectHome=yes\n"
+                 "PrivateTmp=disconnected\n")[0][1] == "OK"
+
+
+def test_systemd_flags_values_it_does_not_recognise(tmp_path):
+    """A value systemd cannot parse is ignored by systemd, so it protects nothing."""
+    from agentes.hardening.service_hardening import ServiceHardening
+    p = tmp_path / "typo.service"
+    p.write_text("[Service]\nNoNewPrivileges=ture\nProtectSystem=strict\nProtectHome=read-only\n"
+                 "PrivateTmp=yes\n", encoding="utf-8")
+    r = ServiceHardening.audit_systemd_service(str(p))
+    assert [(f[0], f[1]) for f in r] == [("NoNewPrivileges", "HIGH")]
+    assert "not a value systemd accepts" in r[0][2]
+
+
 def test_secret_scan_does_not_silence_unreadable_files(tmp_path):
     from agentes.defensive.config_manager import ConfigManager
     d = tmp_path / "i_am_a_dir"

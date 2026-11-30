@@ -1,6 +1,10 @@
+import io
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import tokenize
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from ..common.secret_values import is_token_like, looks_fabricated, looks_like_prose
 
 
 class ConfigManager:
@@ -11,9 +15,10 @@ class ConfigManager:
 
     # Key names that suggest a secret. The trailing \w* lets 'aws_secret_access_key' match
     # through 'secret'. 'auth' must end the word or carry a credential suffix, so that
-    # 'AUTHENTIC' or 'AUTHOR' are not flagged.
+    # 'AUTHENTIC' or 'AUTHOR' are not flagged; 'token' must not continue as 'tokenize' or
+    # 'tokenizer', which name a text splitter (SQLite FTS5, NLP), not a credential.
     _SECRET_KEY_NAMES = (
-        r'(?:api[_-]?key|secret|password|passwd|passphrase|token'
+        r'(?:api[_-]?key|secret|password|passwd|passphrase|token(?!i[sz])'
         r'|auth(?:[_-]?(?:token|key|secret|code|header|pw|pass)\w*)?(?![A-Za-z0-9])'
         r'|credential|access[_-]?key|client[_-]?secret|private[_-]?key)\w*'
     )
@@ -192,13 +197,21 @@ class ConfigManager:
         )
 
     @staticmethod
-    def _match_secret_line(line: str, *, is_test_file: bool) -> Optional[Tuple[str, str]]:
+    def _match_secret_line(line: str, *, is_test_file: bool, is_python: bool = False,
+                           in_docstring: bool = False) -> Optional[Tuple[str, str]]:
         """
         Look for a secret in one line and return (description, masked line), or None.
-        Provider-specific matches count even inside comments; generic key-name matches are
-        ignored in comments and test files, where sample credentials are expected.
+
+        Provider-specific matches count even inside comments and docstrings. In test files they
+        are skipped only when the token was typed by hand (looks_fabricated): tests exercise
+        redaction with tokens like 'sk-abc123DEF456...', while a real key there is still a leak.
+
+        Generic key-name matches are ignored in comments, docstrings and test files, where
+        sample credentials are expected; when the value is prose ('"HASS_TOKEN": "Home
+        Assistant"'); and, in Python, when the line is a bare annotation ('auth: "AuthManager"'
+        names a type).
         """
-        is_comment = ConfigManager._is_comment(line)
+        is_comment = in_docstring or ConfigManager._is_comment(line)
         for pos, (pattern, desc) in enumerate(ConfigManager._COMPILED_SECRET_PATTERNS):
             match = pattern.search(line)
             if not match:
@@ -212,10 +225,64 @@ class ConfigManager:
                     key.lower() == value.strip().lower()
                     or ConfigManager._PLACEHOLDER_RE.match(value)
                     or ConfigManager._NAMES_A_FIELD_RE.search(key)
+                    or looks_like_prose(value, key)
+                    or (is_python and ConfigManager._is_annotation(line, match))
                 ):
                     continue
+            elif is_test_file and looks_fabricated(match.group(0)):
+                continue
             return desc, ConfigManager._redact_line(line, match, is_generic)
         return None
+
+    # A forward-reference type: a dotted name, optionally subscripted or joined with '|'
+    # ('AuthManager', 'core.auth.AuthManager', 'Optional[Token]', 'Token | None').
+    _TYPE_EXPR_RE = re.compile(
+        r"^[A-Za-z_][\w.]*(?:\[[\w.\[\], |]*\])?(?:\s*\|\s*[A-Za-z_][\w.]*(?:\[[\w.\[\], |]*\])?)*$"
+    )
+
+    @staticmethod
+    def _is_annotation(line: str, match: re.Match) -> bool:
+        """
+        'name: "Type"' as a statement of its own, with a type in the string. In Python that is
+        an annotation with a forward reference; a hardcoded secret is written 'name = "..."'.
+        The value must read as a type: 'auth_token: "abcdef1234567890abcd"' is still key
+        material, whatever the syntax says.
+        """
+        if not match.lastindex or match.lastindex < 2:
+            return False
+        separator = line[match.end(1):match.start(2) - 1]
+        if ":" not in separator or "=" in separator or line[:match.start(1)].strip():
+            return False
+        value = match.group(2).strip()
+        return bool(ConfigManager._TYPE_EXPR_RE.match(value)) and not is_token_like(value)
+
+    @staticmethod
+    def _docstring_lines(text: str) -> Set[int]:
+        """
+        Lines (1-based) covered by bare string statements in Python source: docstrings, which
+        document rather than configure, so generic matches there are ignored like comments.
+        A string that is assigned or passed somewhere is code and keeps being scanned.
+        Empty when the source does not tokenize: every line is then treated as code.
+        """
+        lines: Set[int] = set()
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        except (tokenize.TokenError, SyntaxError):
+            return lines
+        skip = (tokenize.NL, tokenize.COMMENT)
+        statement_start = (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING)
+        previous = tokenize.NEWLINE
+        for i, tok in enumerate(tokens):
+            if tok.type in skip:
+                continue
+            if tok.type == tokenize.STRING and previous in statement_start:
+                j = i + 1
+                while j < len(tokens) and tokens[j].type in skip:
+                    j += 1
+                if j == len(tokens) or tokens[j].type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                    lines.update(range(tok.start[0], tok.end[0] + 1))
+            previous = tok.type
+        return lines
 
     @staticmethod
     def scan_file_for_secrets(filepath: str) -> List[Tuple[int, str, str]]:
@@ -226,13 +293,20 @@ class ConfigManager:
         """
         findings: List[Tuple[int, str, str]] = []
         is_test_file = ConfigManager._is_test_file(filepath)
+        is_python = filepath.lower().endswith(".py")
         try:
             with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                for idx, line in enumerate(f, 1):
-                    hit = ConfigManager._match_secret_line(line, is_test_file=is_test_file)
-                    if hit is not None:
-                        desc, masked_line = hit
-                        findings.append((idx, desc, masked_line))
+                text = f.read()
+            docstrings = ConfigManager._docstring_lines(text) if is_python else set()
+            # StringIO splits on '\n' only, like iterating the file did: str.splitlines() would
+            # also split on form feeds and U+2028 and shift every line number after them.
+            for idx, line in enumerate(io.StringIO(text), 1):
+                hit = ConfigManager._match_secret_line(
+                    line, is_test_file=is_test_file, is_python=is_python,
+                    in_docstring=idx in docstrings)
+                if hit is not None:
+                    desc, masked_line = hit
+                    findings.append((idx, desc, masked_line))
         except FileNotFoundError:
             return [(0, "Read error", f"File '{filepath}' does not exist.")]
         except OSError as exc:

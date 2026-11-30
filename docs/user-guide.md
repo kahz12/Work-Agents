@@ -1667,10 +1667,14 @@ Rule: `SYSTEMD`. Commented-out lines are ignored: a commented directive protects
 |--------------------|--------------------|---------------------------------------|
 | `NoNewPrivileges`  | `true`             | HIGH                                  |
 | `ProtectSystem`    | any active value (`strict`, `full`, `true`) | MEDIUM       |
-| `ProtectHome`      | `true`             | MEDIUM                                |
-| `PrivateTmp`       | `true`             | LOW                                   |
+| `ProtectHome`      | `true`, `read-only` or `tmpfs` | MEDIUM                    |
+| `PrivateTmp`       | `true` or `disconnected` | LOW                             |
 
-A directive counts as disabled with `false`, `no`, `off`, `0` or an empty value.
+`true` may be written in any form systemd accepts: `true`, `yes`, `on` or `1`.
+`ProtectHome=read-only` and `tmpfs` are deliberate settings (a service that lives under `/home`
+cannot use `true`) and are not flagged. A directive counts as disabled with `false`, `no`,
+`off`, `0` or an empty value, and also with a value systemd does not recognise (such as `ture`),
+because systemd ignores it.
 
 ### YAML and Kubernetes
 
