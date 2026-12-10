@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from . import audits, rules
 from .baseline import Baseline
-from .findings import blocking_count
+from .findings import Finding, blocking_count
 from .reporting import (
     build_pipeline_report,
     ensure_reports_dir,
@@ -31,12 +31,58 @@ _REPORT_FILENAMES = {"pipeline.json", "analyze.json", "openapi.json"}
 
 
 def _should_skip_dir(dirpath: str, dirname: str, *, reports_abs: Optional[str] = None) -> bool:
+    # Skip excluded trees before checking symlinks: a virtualenv's bin/python legitimately
+    # symlinks to a system interpreter outside the project.
     if dirname in _EXCLUDED_DIRS or dirname.endswith(".egg-info") or dirname.startswith(("venv", ".venv")):
         return True
     full = os.path.join(dirpath, dirname)
     if reports_abs is not None and os.path.abspath(full) == reports_abs:
         return True
+    # Leave symlinked directories to the symlink boundary check rather than probing inside them
+    # for pyvenv.cfg, which would traverse outside the root.
+    if os.path.islink(full):
+        return False
     return os.path.isfile(os.path.join(full, "pyvenv.cfg"))
+
+
+def is_escaped_symlink(path: str, root: str) -> bool:
+    """True when path is a symlink whose resolved target lies outside root."""
+    if not os.path.islink(path):
+        return False
+    real_root = os.path.realpath(root)
+    real_path = os.path.realpath(path)
+    prefix = real_root if real_root.endswith(os.sep) else real_root + os.sep
+    return real_path != real_root and not real_path.startswith(prefix)
+
+
+def scan_escaped_symlinks(target: str, *, reports_dir: Optional[str] = None) -> List[Finding]:
+    """
+    Find symbolic links inside a target directory that resolve outside target without
+    opening or exposing their destination path.
+    """
+    if not os.path.isdir(target):
+        return []
+    reports_abs = os.path.abspath(reports_dir) if reports_dir else None
+    findings: List[Finding] = []
+    # The resolved destination is omitted from the message on purpose: SARIF and HTML reports
+    # are routinely published as CI artefacts and must not disclose host paths.
+    msg = "Symbolic link points outside the audited root and was not followed."
+    for dirpath, dirnames, filenames in os.walk(target):
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            if _should_skip_dir(dirpath, d, reports_abs=reports_abs):
+                continue
+            full_d = os.path.join(dirpath, d)
+            if is_escaped_symlink(full_d, target):
+                findings.append(Finding(full_d, 0, "HIGH", msg, "SYMLINK"))
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            fp = os.path.join(dirpath, fn)
+            if is_escaped_symlink(fp, target):
+                findings.append(Finding(fp, 0, "HIGH", msg, "SYMLINK"))
+    return findings
 
 
 def _iter_python_files(target: str) -> List[str]:
@@ -46,10 +92,15 @@ def _iter_python_files(target: str) -> List[str]:
         return []
     files = []
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if not _should_skip_dir(dirpath, d)]
+        dirnames[:] = [
+            d for d in dirnames
+            if not _should_skip_dir(dirpath, d) and not is_escaped_symlink(os.path.join(dirpath, d), target)
+        ]
         for fn in filenames:
             if fn.endswith(".py"):
-                files.append(os.path.join(dirpath, fn))
+                fp = os.path.join(dirpath, fn)
+                if not is_escaped_symlink(fp, target):
+                    files.append(fp)
     return sorted(files)
 
 
@@ -74,11 +125,15 @@ def _iter_secret_scan_files(target: str, py_scanned: List[str], *, reports_dir: 
         return list(py_scanned) + extra_files
 
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if not _should_skip_dir(dirpath, d, reports_abs=reports_abs)]
+        dirnames[:] = [
+            d for d in dirnames
+            if not _should_skip_dir(dirpath, d, reports_abs=reports_abs)
+            and not is_escaped_symlink(os.path.join(dirpath, d), target)
+        ]
         for fn in sorted(filenames):
             if _is_secret_config_file(fn):
                 fp = os.path.join(dirpath, fn)
-                if fp not in seen:
+                if fp not in seen and not is_escaped_symlink(fp, target):
                     seen.add(fp)
                     extra_files.append(fp)
 
@@ -94,7 +149,7 @@ def _is_infra_file(fn: str) -> bool:
         or fn.endswith(".dockerfile")
         or fn.endswith(".service")
         or (fn.startswith("requirements") and fn.endswith(".txt"))
-        or fn == "package.json"
+        or fn in ("package.json", "pyproject.toml")
         or fn.endswith((".yml", ".yaml"))
     )
 
@@ -114,10 +169,16 @@ def _iter_infra_files(target: str, *, reports_dir: Optional[str] = None) -> List
     files: List[str] = []
     reports_abs = os.path.abspath(reports_dir) if reports_dir else None
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if not _should_skip_dir(dirpath, d, reports_abs=reports_abs)]
+        dirnames[:] = [
+            d for d in dirnames
+            if not _should_skip_dir(dirpath, d, reports_abs=reports_abs)
+            and not is_escaped_symlink(os.path.join(dirpath, d), target)
+        ]
         for fn in sorted(filenames):
             if _is_infra_file(fn) and not _is_helm_template(dirpath, fn):
-                files.append(os.path.join(dirpath, fn))
+                fp = os.path.join(dirpath, fn)
+                if not is_escaped_symlink(fp, target):
+                    files.append(fp)
     return sorted(files)
 
 
@@ -130,8 +191,16 @@ def _iter_dependency_manifests(target: str, *, reports_dir: Optional[str] = None
     files: List[str] = []
     reports_abs = os.path.abspath(reports_dir) if reports_dir else None
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if not _should_skip_dir(dirpath, d, reports_abs=reports_abs)]
-        files.extend(os.path.join(dirpath, fn) for fn in filenames if manifest_reader(fn))
+        dirnames[:] = [
+            d for d in dirnames
+            if not _should_skip_dir(dirpath, d, reports_abs=reports_abs)
+            and not is_escaped_symlink(os.path.join(dirpath, d), target)
+        ]
+        for fn in filenames:
+            if manifest_reader(fn):
+                fp = os.path.join(dirpath, fn)
+                if not is_escaped_symlink(fp, target):
+                    files.append(fp)
     return sorted(files)
 
 
@@ -213,7 +282,8 @@ def audit_infra_and_deps(
     reports_dir: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Audit Dockerfiles, systemd units, requirements*.txt, package.json and YAML/Kubernetes files.
+    Audit Dockerfiles, systemd units, requirements*.txt, pyproject.toml, package.json and
+    YAML/Kubernetes files.
     Returns (findings, number of files audited).
 
     agents_root is accepted so existing callers keep working; it is ignored.
@@ -224,7 +294,9 @@ def audit_infra_and_deps(
         kind = audits.detect_kind(fp)
         if kind in audits.INFRA_KINDS:
             findings.extend(f.to_dict() for f in audits.audit_file(fp, kind))
-    return findings, len(infra_files)
+    escaped = scan_escaped_symlinks(target, reports_dir=reports_dir)
+    findings.extend(f.to_dict() for f in escaped)
+    return findings, len(infra_files) + len(escaped)
 
 
 # Stages whose failure fails the pipeline. Metrics and documentation are informational only.

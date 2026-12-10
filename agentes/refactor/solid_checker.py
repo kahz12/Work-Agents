@@ -2,6 +2,7 @@ import ast
 import builtins
 from typing import List, Optional, Tuple, Union
 
+from ..common.handlers import silent_return
 from ..common.imports import ImportMap
 
 _BUILTIN_NAMES = frozenset(dir(builtins))
@@ -301,8 +302,10 @@ class SOLIDAuditor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
-        # Exception hygiene: no empty handlers, no silent `return None`, no lost __cause__.
+        # Exception hygiene: no empty handlers, no silent `return None` (or `return {}`...), no
+        # lost __cause__.
         is_broad = _is_broad_exception_type(node.type)
+        returned = silent_return(node.body) if is_broad else None
         if node.type is None:
             self.findings.append((
                 node.lineno,
@@ -322,14 +325,12 @@ class SOLIDAuditor(ast.NodeVisitor):
                     "HIGH",
                     "The 'except' block silences the exception with 'pass'/'...'. Handle the error explicitly (fail fast).",
                 ))
-            elif is_broad and isinstance(stmt, ast.Return) and (
-                stmt.value is None or (isinstance(stmt.value, ast.Constant) and stmt.value.value is None)
-            ):
+            elif returned is not None:
                 self.findings.append((
                     node.lineno,
                     "EXCEPTION-HYGIENE",
                     "HIGH",
-                    "A broad catch silently returns None, hiding the failure. "
+                    f"A broad catch silently returns {returned}, hiding the failure. "
                     "Raise a specific exception or log the error.",
                 ))
 

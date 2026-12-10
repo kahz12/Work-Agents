@@ -1,4 +1,16 @@
 import os
+import re
+
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_UNSAFE_YAML_SCALAR_RE = re.compile(r"[\x00-\x1f\x7f\"'`\s]")
+
+
+def _validate_compose_scalar(name: str, value: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value):
+        raise ValueError(f"{name} must be a non-empty string.")
+    if value and _UNSAFE_YAML_SCALAR_RE.search(value):
+        raise ValueError(f"Invalid {name} {value!r}: whitespace, quotes and control characters are not allowed.")
+    return value
 
 
 class DockerComposeGenerator:
@@ -17,14 +29,25 @@ class DockerComposeGenerator:
         cpus: str = "0.50",
         dockerfile: str = "Dockerfile.hardened",
         use_image: bool = False,
+        bind_host: str = "127.0.0.1",
     ) -> str:
         """
         Write a hardened docker-compose.yml and return its path.
 
-        By default the service is built locally from `dockerfile`. It pulls `image` instead
-        when use_image=True or when a non-placeholder image was passed explicitly (the CLI's
-        --image flag).
+        By default the service is built locally from `dockerfile` and published on loopback
+        (`127.0.0.1`). It pulls `image` instead when use_image=True or when a non-placeholder
+        image was passed explicitly (the CLI's --image flag).
         """
+        if not isinstance(service_name, str) or not _SERVICE_NAME_RE.fullmatch(service_name):
+            raise ValueError(f"Invalid service_name {service_name!r}.")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ValueError(f"port must be an integer between 1 and 65535, got {port!r}.")
+        _validate_compose_scalar("image", image)
+        _validate_compose_scalar("mem_limit", mem_limit)
+        _validate_compose_scalar("cpus", cpus)
+        _validate_compose_scalar("dockerfile", dockerfile)
+        _validate_compose_scalar("bind_host", bind_host, allow_empty=True)
+
         if use_image or (image and image != "myorg/myapp:1.0.0" and not image.startswith("myorg/myservice")):
             # An explicitly chosen prebuilt image takes precedence over a local build.
             source = f"    image: {image}\n"
@@ -34,6 +57,10 @@ class DockerComposeGenerator:
                 "      context: .\n"
                 f"      dockerfile: {dockerfile}\n"
             )
+
+        # Docker's NAT rules publish 0.0.0.0 ports ahead of host firewall INPUT chains (such as
+        # ufw), so loopback binding is used by default unless the caller explicitly widens it.
+        port_mapping = f"{bind_host}:{port}:{port}" if bind_host else f"{port}:{port}"
 
         # deploy.resources.limits (Swarm) spells megabytes with an uppercase suffix: 512m -> 512M.
         mem_deploy = mem_limit.upper() if mem_limit[-1:].lower() == "m" else mem_limit
@@ -46,11 +73,13 @@ version: '3.8'
 services:
   {service_name}:
 {source}    ports:
-      - "{port}:{port}"
+      - "{port_mapping}"
     restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp
+    cap_drop:
+      - ALL
     mem_limit: {mem_limit}
     cpus: {cpus}
     mem_reservation: 128m

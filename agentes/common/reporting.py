@@ -111,6 +111,7 @@ _SARIF_RULE_DESCRIPTIONS: Dict[str, str] = dict((
     ("LOG", "Anomaly, critical error or sensitive data found in a log."),
     ("PERF", "Suboptimal performance pattern (Big-O, memory or I/O)."),
     ("YAML", "Syntax or format error in a YAML file."),
+    ("SYMLINK", "Symbolic link pointing outside the audited project root."),
 ))
 
 

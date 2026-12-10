@@ -25,6 +25,7 @@ import builtins
 import json
 import math
 import operator
+import os
 import subprocess
 import sys
 import tempfile
@@ -100,12 +101,28 @@ def _interpret_name(node: ast.Name, env: Dict[str, Any]) -> Any:
     return env[node.id]
 
 
+# Static evaluation runs in-process without --record, so sequence repetition and integer
+# growth are capped to prevent an analysed function from exhausting memory while generating tests.
+_MAX_STATIC_SEQ_LEN = 10_000
+_MAX_STATIC_INT_BITS = 4096
+
+
 def _interpret_binop(node: ast.BinOp, env: Dict[str, Any]) -> Any:
     if type(node.op) not in _BIN_OPS:
         raise _GiveUp  # @ and any operator added in future Python versions
     left, right = _interpret(node.left, env), _interpret(node.right, env)
     if isinstance(node.op, (ast.Pow, ast.LShift)) and not (isinstance(right, int) and 0 <= right <= 64):
         raise _GiveUp  # avoids building huge results
+    if isinstance(node.op, ast.Mult):
+        if isinstance(left, (str, bytes, list, tuple)) and isinstance(right, int) and not isinstance(right, bool):
+            if right > _MAX_STATIC_SEQ_LEN or (left and right > 0 and len(left) * right > _MAX_STATIC_SEQ_LEN):
+                raise _GiveUp
+        elif isinstance(right, (str, bytes, list, tuple)) and isinstance(left, int) and not isinstance(left, bool):
+            if left > _MAX_STATIC_SEQ_LEN or (right and left > 0 and len(right) * left > _MAX_STATIC_SEQ_LEN):
+                raise _GiveUp
+        elif isinstance(left, int) and isinstance(right, int) and not isinstance(left, bool) and not isinstance(right, bool):
+            if left.bit_length() + right.bit_length() > _MAX_STATIC_INT_BITS:
+                raise _GiveUp
     return _apply(_BIN_OPS[type(node.op)], left, right)
 
 
@@ -493,6 +510,21 @@ class RecordingError(RuntimeError):
     """The module could not be imported or run to record results."""
 
 
+# Only OS runtime variables are forwarded to the recorder subprocess: importing a target module
+# executes its top-level code, which must never inherit CI tokens or cloud credentials.
+_SAFE_RECORD_ENV_KEYS = (
+    "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+    "HOME", "LANG", "LC_ALL", "PYTHONIOENCODING",
+)
+
+
+def _scrubbed_record_env() -> Dict[str, str]:
+    """Minimal environment for the recorder subprocess, stripping caller credentials and tokens."""
+    env = {k: os.environ[k] for k in _SAFE_RECORD_ENV_KEYS if k in os.environ}
+    env["AGENTES_OFFLINE"] = "1"
+    return env
+
+
 def record_outcomes(source_filepath: str, calls: Dict[str, str], *, timeout: float = 20.0) -> Dict[str, Outcome]:
     """
     Evaluate each expression in calls (key -> "func(1, 2)") in a separate, isolated (-I)
@@ -509,7 +541,8 @@ def record_outcomes(source_filepath: str, calls: Dict[str, str], *, timeout: flo
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", _RECORDER, src_dir, module_name],
-                input=json.dumps(calls), capture_output=True, text=True, timeout=timeout, cwd=workdir,
+                input=json.dumps(calls), capture_output=True, text=True, timeout=timeout,
+                cwd=workdir, env=_scrubbed_record_env(),
             )
         except subprocess.TimeoutExpired as exc:
             raise RecordingError(f"Recording took longer than {timeout:.0f} s: some function does not terminate.") from exc

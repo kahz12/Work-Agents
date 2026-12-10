@@ -18,7 +18,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from ..common.network import is_offline  # noqa: F401 - re-exported for the rest of the agent
+from ..common.network import is_offline, read_bounded, safe_urlopen  # noqa: F401 - re-exported for the rest of the agent
 
 PYPI_JSON_URL = "https://pypi.org/pypi/{name}/json"
 USER_AGENT = "agentes-devsecops (+https://github.com/kahz12/Work-Agents)"
@@ -41,10 +41,10 @@ def http_get_json(url: str, *, timeout: float = 10.0, data: Optional[bytes] = No
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
-            return json.loads(resp.read().decode("utf-8"))
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+        with safe_urlopen(req, timeout=timeout) as resp:
+            return json.loads(read_bounded(resp).decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise PackageNotFound(url) from exc

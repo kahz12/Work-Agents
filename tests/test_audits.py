@@ -18,6 +18,7 @@ from agentes.common.findings import Finding  # noqa: E402
 @pytest.mark.parametrize("name, kind", [
     ("Dockerfile", "docker"), ("Dockerfile.prod", "docker"), ("app.dockerfile", "docker"),
     ("api.service", "systemd"), ("requirements-dev.txt", "deps"), ("package.json", "deps"),
+    ("pyproject.toml", "deps"),
     ("ci.yml", "yaml"), ("values.yaml", "yaml"), (".env", "env"), (".env.local", "env"), ("prod.env", "env"),
     ("app.log", "logs"), ("test_api.py", "tests"), ("api_test.py", "tests"), ("api.py", None), ("README.md", None),
 ])

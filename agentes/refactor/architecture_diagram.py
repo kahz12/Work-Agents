@@ -1,5 +1,20 @@
 import ast
-from typing import List, Tuple
+from typing import List, Optional, Tuple
+
+
+def _base_name(node: ast.expr) -> Optional[str]:
+    """
+    The class a base expression names, as Mermaid can show it: 'ABC' for 'abc.ABC' (a dot is
+    not valid in a Mermaid class name) and 'BaseRepo' for 'BaseRepo[User]'. None for a base
+    computed at runtime, such as 'namedtuple("P", "x y")'.
+    """
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
 
 
 class ArchitectureDiagramGenerator:
@@ -25,7 +40,7 @@ class ArchitectureDiagramGenerator:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 class_name = node.name
-                bases = [b.id for b in node.bases if isinstance(b, ast.Name)]
+                bases = [name for name in map(_base_name, node.bases) if name]
                 methods = [m.name for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
                 classes_info.append((class_name, bases, methods))
 

@@ -161,8 +161,11 @@ def _gen_docs(args: argparse.Namespace, out: str) -> List[str]:
 
     source = require_python_file(args.source)
     guard_overwrite(out, args.force)
-    ensure_parent(out)
-    MarkdownDocGenerator.generate_module_docs(source, out)
+    try:
+        # Creates the output's folder itself, once the source has parsed.
+        MarkdownDocGenerator.generate_module_docs(source, out)
+    except (SyntaxError, ValueError) as exc:   # ValueError covers UnicodeDecodeError
+        raise CliError(f"Could not read {args.source}: {exc}") from None
     return [out]
 
 
@@ -171,8 +174,12 @@ def _gen_diagram(args: argparse.Namespace, out: str) -> List[str]:
 
     source = require_python_file(args.source)
     guard_overwrite(out, args.force)
-    ensure_parent(out)
     diagram = ArchitectureDiagramGenerator.generate_mermaid_diagram(source).strip()
+    if diagram.startswith("%%"):
+        # The generator reports a source it cannot read as a Mermaid comment ('%% ... %%').
+        # Written to the output, that would pass for a diagram.
+        raise CliError(f"Could not read {args.source}: {diagram.strip('% ').split(': ', 1)[-1]}")
+    ensure_parent(out)
     if out.endswith(".md") and not diagram.startswith("```"):
         diagram = f"# Class diagram of {os.path.basename(source)}\n\n```mermaid\n{diagram}\n```"
     with open(out, "w", encoding="utf-8") as fh:
@@ -254,7 +261,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
         )
     out = args.output or (default(args) if callable(default) else default)
     out = os.path.abspath(os.path.expanduser(out))
-    written = handler(args, out)
+    try:
+        written = handler(args, out)
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
     if not written:
         ui.warn("No file was generated.")
         return 0

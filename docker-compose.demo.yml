@@ -4,11 +4,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.demo
+    # Bind to loopback so Docker NAT does not expose the demo server to the local network.
     ports:
-      - "9100:9100"
+      - "127.0.0.1:9100:9100"
     read_only: true
     tmpfs:
       - /tmp
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m

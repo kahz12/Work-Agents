@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, Type
 
@@ -25,8 +26,23 @@ _ARGON2_ERRORS: Tuple[Type[BaseException], ...] = (argon2.exceptions.Argon2Error
 # What verifying a malformed hash can raise. Such a hash simply does not match; nothing propagates.
 _VERIFY_ERRORS: Tuple[Type[BaseException], ...] = (*_ARGON2_ERRORS, ValueError, TypeError, IndexError)
 
-# OWASP (2023) recommended minimum for PBKDF2-HMAC-SHA256.
+# OWASP (2023) recommended minimum for PBKDF2-HMAC-SHA256. The upper bounds keep a tampered
+# hash record or an oversized password input from pinning a worker thread inside OpenSSL/C.
 PBKDF2_ITERATIONS = 600_000
+MAX_PBKDF2_ITERATIONS = 5_000_000
+MAX_PASSWORD_BYTES = 1024
+_ALLOWED_PBKDF2_HASHES = frozenset({"sha256", "sha512"})
+# bcrypt 5.x rejects raw passwords longer than 72 UTF-8 bytes; longer ones are pre-hashed with
+# SHA-256 under the "bcrypt-sha256:" prefix so existing "bcrypt:" hashes remain compatible.
+_BCRYPT_MAX_BYTES = 72
+
+
+def _password_bytes(password: Any) -> Optional[bytes]:
+    """UTF-8 bytes of a non-empty password within MAX_PASSWORD_BYTES, or None."""
+    if not isinstance(password, str) or not password:
+        return None
+    raw = password.encode("utf-8")
+    return raw if len(raw) <= MAX_PASSWORD_BYTES else None
 
 
 class RateLimiter:
@@ -42,6 +58,7 @@ class RateLimiter:
         self.window_seconds = window_seconds
         self.max_tracked_keys = max(1, max_tracked_keys)
         self.requests: Dict[str, List[float]] = {}
+        self._lock = threading.Lock()
 
     def _evict_stale(self, now: float) -> None:
         expired = [
@@ -55,21 +72,22 @@ class RateLimiter:
             del self.requests[oldest_key]
 
     def is_allowed(self, identifier: str) -> bool:
-        now = time.time()
-        timestamps = [t for t in self.requests.get(identifier, []) if now - t < self.window_seconds]
+        with self._lock:
+            now = time.time()
+            timestamps = [t for t in self.requests.get(identifier, []) if now - t < self.window_seconds]
 
-        if len(timestamps) < self.max_requests:
-            if identifier not in self.requests and len(self.requests) >= self.max_tracked_keys:
-                self._evict_stale(now)
-            timestamps.append(now)
-            self.requests[identifier] = timestamps
-            return True
+            if len(timestamps) < self.max_requests:
+                if identifier not in self.requests and len(self.requests) >= self.max_tracked_keys:
+                    self._evict_stale(now)
+                timestamps.append(now)
+                self.requests[identifier] = timestamps
+                return True
 
-        if timestamps:
-            self.requests[identifier] = timestamps
-        else:
-            self.requests.pop(identifier, None)
-        return False
+            if timestamps:
+                self.requests[identifier] = timestamps
+            else:
+                self.requests.pop(identifier, None)
+            return False
 
 
 class AuthManager:
@@ -99,6 +117,8 @@ class AuthManager:
         counts as acceptable even without symbols or digits.
         It makes no network calls; password_policy.pwned_count does that.
         """
+        if not isinstance(password, str) or len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            return 0, [f"Password must be a string of at most {MAX_PASSWORD_BYTES} UTF-8 bytes."]
         score, feedback = AuthManager._composition_score(password)
         if len(password) >= 16:
             # In a long passphrase, length makes up for composition, so no symbols are demanded.
@@ -170,18 +190,29 @@ class AuthManager:
         Hash a password with Argon2 or bcrypt when installed, otherwise with PBKDF2-HMAC-SHA256,
         a random 16-byte salt and `iterations` rounds (600,000 by default).
 
-        The result is prefixed with its backend ("argon2:", "bcrypt:", "pbkdf2:sha256:...") so
-        verify_password knows how to check it.
+        The result is prefixed with its backend ("argon2:", "bcrypt:", "bcrypt-sha256:",
+        "pbkdf2:sha256:...") so verify_password knows how to check it. Passwords longer than
+        72 UTF-8 bytes under bcrypt are pre-hashed with SHA-256 under the "bcrypt-sha256:"
+        prefix; existing "bcrypt:" hashes remain untouched.
         """
+        pwd_bytes = _password_bytes(password)
+        if pwd_bytes is None:
+            raise ValueError(f"Password must be a non-empty string of at most {MAX_PASSWORD_BYTES} UTF-8 bytes.")
+        if isinstance(iterations, bool) or not isinstance(iterations, int) or not (1 <= iterations <= MAX_PBKDF2_ITERATIONS):
+            raise ValueError(f"iterations must be an integer between 1 and {MAX_PBKDF2_ITERATIONS}.")
         if HAS_ARGON2:
             ph = argon2.PasswordHasher()
             return f"argon2:{ph.hash(password)}"
         elif HAS_BCRYPT:
-            hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
+            if len(pwd_bytes) > _BCRYPT_MAX_BYTES:
+                prehashed = hashlib.sha256(pwd_bytes).hexdigest().encode("ascii")
+                hashed = bcrypt.hashpw(prehashed, bcrypt.gensalt())
+                return f"bcrypt-sha256:{hashed.decode('ascii')}"
+            hashed = bcrypt.hashpw(pwd_bytes, bcrypt.gensalt())
             return f"bcrypt:{hashed.decode('ascii')}"
 
         salt = os.urandom(16)
-        pwd_hash = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, iterations)
+        pwd_hash = hashlib.pbkdf2_hmac('sha256', pwd_bytes, salt, iterations)
         return f"pbkdf2:sha256:{iterations}:{base64.b64encode(salt).decode('ascii')}:{base64.b64encode(pwd_hash).decode('ascii')}"
 
     @staticmethod
@@ -203,21 +234,42 @@ class AuthManager:
     def verify_password(password: str, stored_hash_str: str) -> bool:
         """
         Check a password against its stored hash using a constant-time comparison. A malformed
-        hash returns False instead of raising.
+        hash or oversized password returns False instead of raising.
         """
+        pwd_bytes = _password_bytes(password)
+        if pwd_bytes is None or not isinstance(stored_hash_str, str):
+            return False
         try:
-            if stored_hash_str.startswith("argon2:") and HAS_ARGON2:
+            if stored_hash_str.startswith("argon2:"):
+                if not HAS_ARGON2:
+                    return False
                 ph = argon2.PasswordHasher()
                 return ph.verify(stored_hash_str[7:], password)
-            elif stored_hash_str.startswith("bcrypt:") and HAS_BCRYPT:
-                return bcrypt.checkpw(password.encode('utf-8'), stored_hash_str[7:].encode('ascii'))
+            if stored_hash_str.startswith("bcrypt-sha256:"):
+                if not HAS_BCRYPT:
+                    return False
+                prehashed = hashlib.sha256(pwd_bytes).hexdigest().encode("ascii")
+                return bcrypt.checkpw(prehashed, stored_hash_str[14:].encode('ascii'))
+            if stored_hash_str.startswith("bcrypt:"):
+                if not HAS_BCRYPT or len(pwd_bytes) > _BCRYPT_MAX_BYTES:
+                    return False
+                return bcrypt.checkpw(pwd_bytes, stored_hash_str[7:].encode('ascii'))
 
-            algorithm, hash_name, iterations_str, salt_b64, hash_b64 = stored_hash_str.split(':')
+            parts = stored_hash_str.split(':')
+            if len(parts) != 5:
+                return False
+            algorithm, hash_name, iterations_str, salt_b64, hash_b64 = parts
+            if algorithm != "pbkdf2" or hash_name not in _ALLOWED_PBKDF2_HASHES:
+                return False
             iterations = int(iterations_str)
-            salt = base64.b64decode(salt_b64)
-            expected_hash = base64.b64decode(hash_b64)
+            if not (1 <= iterations <= MAX_PBKDF2_ITERATIONS):
+                return False
+            salt = base64.b64decode(salt_b64, validate=True)
+            expected_hash = base64.b64decode(hash_b64, validate=True)
+            if not (1 <= len(salt) <= 128 and 16 <= len(expected_hash) <= 128):
+                return False
 
-            calculated_hash = hashlib.pbkdf2_hmac(hash_name, password.encode('utf-8'), salt, iterations)
+            calculated_hash = hashlib.pbkdf2_hmac(hash_name, pwd_bytes, salt, iterations)
             return hmac.compare_digest(calculated_hash, expected_hash)
         except _VERIFY_ERRORS:
             return False
@@ -229,6 +281,8 @@ class AuthManager:
         Format: {session_id}:{exp}:{sig}. session_id may itself contain ':' because
         verification splits from the right (exp and sig are always the last two fields).
         """
+        if not isinstance(secret_key, str) or not secret_key:
+            raise ValueError("secret_key must be a non-empty string.")
         exp = int(time.time()) + expires_in_seconds
         msg = f"{session_id}:{exp}".encode('utf-8')
         sig = hmac.new(secret_key.encode('utf-8'), msg, hashlib.sha256).hexdigest()
@@ -240,6 +294,8 @@ class AuthManager:
         Check an anti-CSRF token's signature, session binding and expiry.
         Uses rsplit(':', 2) so session IDs containing colons are supported.
         """
+        if not isinstance(secret_key, str) or not secret_key or not isinstance(current_session_id, str):
+            return False
         try:
             parts = token.rsplit(':', 2)
             if len(parts) != 3:
@@ -249,7 +305,7 @@ class AuthManager:
                 return False
             exp = int(exp_str)
 
-            if session_id != current_session_id:
+            if not hmac.compare_digest(session_id.encode('utf-8'), current_session_id.encode('utf-8')):
                 return False
             if time.time() > exp:
                 return False
@@ -265,6 +321,8 @@ class AuthManager:
         """
         Create a JWT-shaped token signed with HMAC-SHA256. An `exp` claim is always added.
         """
+        if not isinstance(secret_key, str) or not secret_key:
+            raise ValueError("secret_key must be a non-empty string.")
         payload_copy = payload.copy()
         payload_copy['exp'] = int(time.time()) + expires_in_seconds
 
@@ -279,11 +337,22 @@ class AuthManager:
         return f"{header_b64}.{payload_b64}.{signature_b64}"
 
     @staticmethod
-    def verify_secure_token(token: str, secret_key: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    def verify_secure_token(
+        token: str,
+        secret_key: str,
+        *,
+        require_exp: bool = True,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """
         Check a token's algorithm, signature and expiry. Returns (valid, payload, reason).
         Only HS256 is accepted, which rules out "alg: none" and algorithm-confusion attacks.
+        By default an `exp` claim is required; pass require_exp=False only for tokens that
+        intentionally omit expiration.
         """
+        if not isinstance(secret_key, str) or not secret_key:
+            return False, None, "Invalid secret key"
+        if not isinstance(token, str):
+            return False, None, "Invalid token format"
         try:
             parts = token.split('.')
             if len(parts) != 3:
@@ -317,6 +386,8 @@ class AuthManager:
                     return False, None, "Verification error: malformed token"
                 if time.time() > exp_val:
                     return False, None, "Token expired"
+            elif require_exp:
+                return False, None, "Missing token expiration (exp)"
 
             return True, payload, "Valid token"
         except (ValueError, TypeError, KeyError, json.JSONDecodeError, UnicodeDecodeError):

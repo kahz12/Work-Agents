@@ -83,9 +83,11 @@ def test_malformed_signed_token_is_rejected_without_raising(token, msg):
     assert AuthManager.verify_secure_token(token, KEY) == (False, None, msg)
 
 
-def test_signed_token_without_exp_is_valid_when_the_signature_matches():
-    """create_secure_token always adds exp; without it, only the signature decides."""
-    ok, data, _ = AuthManager.verify_secure_token(_signed({"alg": "HS256"}, {"sub": "x"}), KEY)
+def test_signed_token_without_exp_requires_opt_in():
+    """Tokens without exp are rejected by default and accepted only with require_exp=False."""
+    token = _signed({"alg": "HS256"}, {"sub": "x"})
+    assert AuthManager.verify_secure_token(token, KEY) == (False, None, "Missing token expiration (exp)")
+    ok, data, _ = AuthManager.verify_secure_token(token, KEY, require_exp=False)
     assert ok and data == {"sub": "x"}
 
 

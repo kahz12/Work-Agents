@@ -1,5 +1,5 @@
 import os
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 
 class ServiceHardening:
@@ -74,49 +74,56 @@ WantedBy=multi-user.target
         with open(filepath, "r", encoding="utf-8") as f:
             content = f.read()
 
-        # Active directives: key -> value. Comments are skipped, because a commented-out
-        # directive enforces nothing even though its text is present in the file.
-        active = {}
+        # Every assignment of each directive, in file order. Comments are skipped, because a
+        # commented-out directive enforces nothing even though its text is present in the file.
+        # Case is kept: systemd reads booleans in any case but the other values only as written.
+        assignments: Dict[str, List[str]] = {}
         for raw in content.splitlines():
             line = raw.strip()
             if not line or line.startswith(("#", ";")) or "=" not in line:
                 continue
             key, _, value = line.partition("=")
-            active[key.strip()] = value.strip().strip('"').lower()
+            assignments.setdefault(key.strip(), []).append(value.strip().strip('"'))
 
-        # Values systemd treats as "off". An empty assignment resets the directive to its
-        # default, which for these directives means no protection.
-        disabled_values = {"false", "no", "off", "0", ""}
-        # systemd parses booleans with parse_boolean(): yes/true/on/1 all mean "on". Comparing
-        # against the literal "true" flagged 'NoNewPrivileges=yes' as unprotected.
-        true_values = {"true", "yes", "on", "1"}
+        # systemd reads these directives with parse_boolean(), which accepts every spelling
+        # below in any case ('NoNewPrivileges=Y' is on). An empty value is not among them:
+        # systemd 259 rejects 'ProtectHome=' like any other value it cannot parse.
+        true_values = {"1", "yes", "y", "true", "t", "on"}
+        disabled_values = {"0", "no", "n", "false", "f", "off"}
         essential_directives = [
-            # (directive, values that enable the protection, level, why it matters)
-            ("NoNewPrivileges", true_values, "HIGH",
+            # (directive, values besides a boolean that enable the protection, level, why it
+            # matters). systemd looks these up as written: 'ProtectHome=Read-Only' is
+            # rejected and the directive enforces nothing.
+            ("NoNewPrivileges", set(), "HIGH",
              "It prevents privilege escalation through setuid binaries."),
-            ("ProtectSystem", true_values | {"full", "strict"}, "MEDIUM",
+            ("ProtectSystem", {"full", "strict"}, "MEDIUM",
              "It protects system files (/usr, /boot, /etc) against writes."),
             # read-only and tmpfs are deliberate settings, not mistakes: a service that lives
             # in a home directory cannot run with ProtectHome=true, which hides /home entirely.
-            ("ProtectHome", true_values | {"read-only", "tmpfs"}, "MEDIUM",
+            ("ProtectHome", {"read-only", "tmpfs"}, "MEDIUM",
              "It isolates users' home directories."),
             # 'disconnected' (systemd 257+) is a private /tmp without the /var/tmp link.
-            ("PrivateTmp", true_values | {"disconnected"}, "LOW",
+            ("PrivateTmp", {"disconnected"}, "LOW",
              "It isolates the temporary files directory /tmp."),
         ]
 
-        for key, enabling, level, reason in essential_directives:
-            current = active.get(key)
-            if current is None:
+        for key, keywords, level, reason in essential_directives:
+            values = assignments.get(key)
+            if not values:
                 findings.append((key, level, f"Missing isolation directive '{key}='. {reason}"))
-            elif current in disabled_values:
-                shown = current or "empty"
-                findings.append((key, level, f"'{key}={shown}' disables the protection. {reason}"))
-            elif current not in enabling:
-                # systemd ignores a value it cannot parse, so the directive enforces nothing.
-                valid = ", ".join(sorted(enabling - true_values) + ["true"])
-                findings.append((key, level, f"'{key}={current}' is not a value systemd accepts "
+                continue
+            # systemd applies the assignments in order and skips, with a warning, one it cannot
+            # parse: the last value it accepted is the one in force, and a typo after it
+            # changes nothing.
+            effective = next((v for v in reversed(values)
+                              if v.lower() in true_values | disabled_values or v in keywords), None)
+            if effective is None:
+                # No value systemd accepts, so the directive enforces nothing.
+                valid = ", ".join(sorted(keywords) + ["true"])
+                findings.append((key, level, f"'{key}={values[-1]}' is not a value systemd accepts "
                                              f"(valid: {valid}). {reason}"))
+            elif effective.lower() in disabled_values:
+                findings.append((key, level, f"'{key}={effective}' disables the protection. {reason}"))
 
         if not findings:
             findings.append(("SYSTEMD", "OK", "The service file has the essential isolation directives."))

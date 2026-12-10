@@ -85,6 +85,6 @@ source = ["agentes"]
 omit = ["agentes/*/fixtures/*"]
 
 [tool.coverage.report]
-fail_under = 95
+fail_under = 97
 skip_covered = true
 show_missing = true

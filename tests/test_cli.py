@@ -88,6 +88,16 @@ def test_missing_path_exits_with_2(run, tmp_path):
     assert "Path does not exist" in err
 
 
+@pytest.mark.parametrize("module", ["agentes", "agentes.cli"])
+def test_python_dash_m_exits_with_the_cli_exit_code(module, monkeypatch, capsys):
+    import runpy
+    monkeypatch.setattr(sys, "argv", [module, "pipelin", "."])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module(module, run_name="__main__")
+    assert exc.value.code == 2
+    assert "'pipeline'" in capsys.readouterr().err
+
+
 def test_legacy_shortcut_and_aliases_still_work(run):
     assert run("--list")[0] == 0
     assert run("list")[0] == 0
@@ -675,6 +685,17 @@ def test_generate_openapi_from_a_broken_source_or_one_without_routes(run, tmp_pa
     plain.write_text("def compute(x):\n    return x\n", encoding="utf-8")
     code, out, err = run("generate", "openapi", "--source", str(plain), "-o", str(tmp_path / "oa.json"), "--no-color")
     assert code == 0 and "No routes detected" in out + err
+
+
+@pytest.mark.parametrize("kind", ["docs", "diagram"])
+def test_generate_from_a_broken_source_fails_and_writes_nothing(run, tmp_path, kind):
+    broken = tmp_path / "broken.py"
+    broken.write_text("def (:\n", encoding="utf-8")
+    code, out, err = run("generate", kind, "--source", str(broken), "-o", str(tmp_path / "out" / "ref.md"))
+    assert code == 2
+    assert "Could not read" in err and "broken.py, line 1" in err and "Unexpected" not in err
+    assert "Generated" not in out
+    assert not (tmp_path / "out").exists()
 
 
 def test_generate_tests_default_output_and_invalid_source(run, tmp_path):

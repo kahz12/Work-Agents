@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional
 
@@ -72,6 +73,9 @@ class PrometheusExporter:
     def build_handler(
         cls,
         health_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+        *,
+        max_concurrent: int = 32,
+        request_timeout: float = 5.0,
     ) -> type:
         """
         Request handler class for /metrics and /healthz. health_fn supplies the health payload;
@@ -83,8 +87,13 @@ class PrometheusExporter:
             return {"status": "HEALTHY", "uptime": uptime}
 
         resolve_health = health_fn or _default_health
+        # BaseHTTPRequestHandler defaults to timeout=None, so an idle client connection would
+        # hold a ThreadingHTTPServer worker thread indefinitely in rfile.readline().
+        concurrency = threading.BoundedSemaphore(max(1, max_concurrent))
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = request_timeout
+
             def log_message(self, fmt, *args):
                 # Silence the default per-request stderr line; scrapes would flood the console.
                 return
@@ -93,27 +102,39 @@ class PrometheusExporter:
                 self.send_response(status_code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_GET(self):
-                if self.path.startswith("/metrics"):
-                    cls.increment()
-                    body = cls.generate_metrics().encode("utf-8")
-                    self._send_bytes(200, "text/plain; version=0.0.4; charset=utf-8", body)
+                if not concurrency.acquire(blocking=False):
+                    cls.increment(error=True)
+                    self._send_bytes(503, "application/json", b'{"error":"server busy"}')
                     return
+                try:
+                    # Match the parsed path exactly rather than with startswith so prefix
+                    # collisions like /metrics_debug return 404 while query strings still work.
+                    route = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+                    if route == "/metrics":
+                        cls.increment()
+                        body = cls.generate_metrics().encode("utf-8")
+                        self._send_bytes(200, "text/plain; version=0.0.4; charset=utf-8", body)
+                        return
 
-                if self.path.startswith("/healthz") or self.path.startswith("/health"):
-                    payload = resolve_health()
-                    status_code = 200 if str(payload.get("status", "")).upper() in ("HEALTHY", "OK") else 503
-                    cls.increment(error=(status_code != 200))
-                    body = json.dumps(payload).encode("utf-8")
-                    self._send_bytes(status_code, "application/json", body)
-                    return
+                    if route in ("/healthz", "/health"):
+                        payload = resolve_health()
+                        status_code = 200 if str(payload.get("status", "")).upper() in ("HEALTHY", "OK") else 503
+                        cls.increment(error=(status_code != 200))
+                        body = json.dumps(payload).encode("utf-8")
+                        self._send_bytes(status_code, "application/json", body)
+                        return
 
-                cls.increment(error=True)
-                body = b'{"error":"not found","paths":["/metrics","/healthz"]}'
-                self._send_bytes(404, "application/json", body)
+                    cls.increment(error=True)
+                    body = b'{"error":"not found","paths":["/metrics","/healthz"]}'
+                    self._send_bytes(404, "application/json", body)
+                finally:
+                    concurrency.release()
 
         return Handler
 

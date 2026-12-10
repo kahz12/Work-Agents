@@ -757,6 +757,136 @@ def test_except_exception_by_what_the_handler_does(tmp_path):
     assert audits.topic(Finding("a.py", reports, "LOW", issues[reports][1])) == "broad-except"
 
 
+def _broad_except_issues(path, code):
+    """{handler line: (level, message)} of the static analyser's except Exception findings."""
+    from agentes.quality.static_checker import StaticCodeAnalyzer
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(code, encoding="utf-8")
+    return {line: (level, msg) for line, level, msg in
+            StaticCodeAnalyzer.analyze_python_file(str(path), prefer_bandit=False) if "except Exception" in msg}
+
+
+def _handler_lines(code):
+    return [i for i, text in enumerate(code.splitlines(), 1) if text.strip().startswith("except Exception")]
+
+
+# --- except Exception in a test: only a handler that makes the error vanish -----------------
+
+IN_TESTS = '''import app
+
+
+def test_nothing_is_swallowed():
+    reached = []
+    try:
+        app.load("x")
+    except Exception:
+        reached.append("swallowed")
+    assert reached == []
+
+
+def test_reports():
+    try:
+        app.load("x")
+    except Exception as exc:
+        print(exc)
+
+
+def test_silences():
+    try:
+        app.load("x")
+    except Exception:
+        pass
+
+
+def load_or_nothing():
+    try:
+        return app.load("x")
+    except Exception:
+        return None
+'''
+
+
+@pytest.mark.parametrize("name", ["test_app.py", "app_test.py", "conftest.py"])
+def test_except_exception_in_a_test_is_reported_only_when_the_error_vanishes(tmp_path, name):
+    issues = _broad_except_issues(tmp_path / name, IN_TESTS)
+    swallowed, reports, silences, returns_nothing = _handler_lines(IN_TESTS)
+    assert swallowed not in issues and reports not in issues
+    assert issues[silences][0] == "HIGH"
+    assert issues[returns_nothing][0] == "MEDIUM" and "silently returns None" in issues[returns_nothing][1]
+
+
+def test_the_same_handlers_outside_a_test_are_still_reported(tmp_path):
+    # Only the file name makes a test: a helper inside tests/ is ordinary code.
+    issues = _broad_except_issues(tmp_path / "tests" / "helpers.py", IN_TESTS)
+    swallowed, reports, silences, returns_nothing = _handler_lines(IN_TESTS)
+    assert issues[swallowed] == ("MEDIUM", "Use of 'except Exception:'. Catch more specific exceptions instead.")
+    assert issues[reports][0] == "LOW"
+    assert issues[silences][0] == "HIGH" and issues[returns_nothing][0] == "MEDIUM"
+
+
+# --- A handler that returns an empty value: one finding, whatever the value -----------------
+
+def _returning(value, caught="Exception"):
+    return (f"def f(x):\n    \"\"\"Doc.\"\"\"\n    try:\n        return int(x)\n"
+            f"    except {caught}:\n        return{' ' + value if value else ''}\n")
+
+
+EMPTY_VALUES = ["", "None", "{}", "[]", "()", "''", "b''", "dict()", "list()", "set()", "tuple()", "frozenset()",
+                "str()", "bytes()"]
+
+
+@pytest.mark.parametrize("value", EMPTY_VALUES)
+def test_both_engines_report_a_handler_that_returns_an_empty_value_as_the_same_problem(tmp_path, value):
+    from agentes.refactor.solid_checker import SOLIDChecker
+
+    code = _returning(value)
+    issues = _broad_except_issues(tmp_path / "mod.py", code)
+    shown = value or "None"
+    level, msg = issues[5]
+    assert level == "MEDIUM" and f"silently returns {shown}," in msg
+    solid = [msg for line, p, _, msg in SOLIDChecker.audit_file(str(tmp_path / "mod.py"))
+             if p == "EXCEPTION-HYGIENE" and line == 5]
+    assert solid == [f"A broad catch silently returns {shown}, hiding the failure. "
+                     "Raise a specific exception or log the error."]
+    assert audits.topic(Finding("mod.py", 5, level, msg)) == audits.topic(Finding("mod.py", 5, "HIGH", solid[0]))
+    assert audits.topic(Finding("mod.py", 5, level, msg)) == "exception-swallow"
+
+
+@pytest.mark.parametrize("value", ["0", "False", "-1", "x", "[x]", "{'error': None}", "dict(a=1)", "list(x)",
+                                   "'n/a'", "default"])
+def test_a_handler_that_returns_a_real_value_is_a_plain_broad_catch(tmp_path, value):
+    from agentes.refactor.solid_checker import SOLIDChecker
+
+    issues = _broad_except_issues(tmp_path / "mod.py", _returning(value))
+    assert issues[5] == ("MEDIUM", "Use of 'except Exception:'. Catch more specific exceptions instead.")
+    assert not any(p == "EXCEPTION-HYGIENE" for _, p, _, _ in SOLIDChecker.audit_file(str(tmp_path / "mod.py")))
+
+
+@pytest.mark.parametrize("caught", ["ValueError", "(ValueError, TypeError)"])
+def test_a_specific_catch_that_returns_nothing_is_not_reported(tmp_path, caught):
+    from agentes.refactor.solid_checker import SOLIDChecker
+
+    (tmp_path / "mod.py").write_text(_returning("{}", caught), encoding="utf-8")
+    assert not _broad_except_issues(tmp_path / "mod.py", _returning("{}", caught))
+    assert not any(p == "EXCEPTION-HYGIENE" for _, p, _, _ in SOLIDChecker.audit_file(str(tmp_path / "mod.py")))
+
+
+def test_the_pipeline_reports_each_handler_that_returns_an_empty_value_once(tmp_path):
+    code = "".join(_returning(value).replace("def f(", f"def f{i}(") + "\n\n"
+                   for i, value in enumerate(["None", "{}", "[]", "0"]))
+    (tmp_path / "mod.py").write_text(code, encoding="utf-8")
+    report, _ = run_pipeline(str(tmp_path), output_dir=str(tmp_path / "rep"), prefer_bandit=False,
+                             check_vulnerabilities=False)
+    handlers = _handler_lines(code)
+    per_line = {line: [f for f in report["findings"] if f["line"] == line] for line in handlers}
+    assert all(len(found) == 1 for found in per_line.values()), per_line
+    *empty, zero = handlers
+    assert all(per_line[line][0]["level"] == "MEDIUM" for line in handlers)
+    assert {audits.topic(Finding.from_dict(per_line[line][0])) for line in empty} == {"exception-swallow"}
+    assert audits.topic(Finding.from_dict(per_line[zero][0])) == "broad-except"
+
+
 # --- Ranges that mirror pyproject.toml ------------------------------------------------------
 
 def test_requirements_mirroring_pyproject_do_not_ask_for_exact_versions(tmp_path):
@@ -775,6 +905,102 @@ def test_requirements_mirroring_pyproject_do_not_ask_for_exact_versions(tmp_path
     # Without a pyproject, or when it cannot be read, everything is reported as usual.
     (tmp_path / "pyproject.toml").write_text("[project\n", encoding="utf-8")
     assert len(DependencyAuditor.audit_requirements_txt(str(req))) == 5
+
+
+# --- pyproject.toml: a range is the contract, a missing minimum is not ----------------------
+
+_TABLES = {
+    "dependencies": '[project]\nname = "demo"\ndependencies = [\n  {decl},\n]\n',
+    "extra": '[project]\nname = "demo"\n[project.optional-dependencies]\ndev = [\n  {decl},\n]\n',
+    "group": '[project]\nname = "demo"\n[dependency-groups]\ndev = [\n  {decl},\n]\n',
+}
+
+
+def _audit_pyproject(tmp_path, text):
+    from agentes.quality.dependency_auditor import DependencyAuditor
+
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+    return DependencyAuditor.audit_pyproject_toml(str(path))
+
+
+@pytest.mark.parametrize("table", sorted(_TABLES))
+@pytest.mark.parametrize("decl, shown", [
+    ('"requests"', "requests"), ('"requests<3"', "requests<3"), ('"requests!=2.0"', "requests!=2.0"),
+    ('"requests[socks]"', "requests[socks]"), ("\"requests; python_version < '3.11'\"", "requests"),
+])
+def test_a_dependency_without_a_minimum_version_is_reported(tmp_path, table, decl, shown):
+    (pkg, level, msg), = _audit_pyproject(tmp_path, _TABLES[table].format(decl=decl))
+    line = _TABLES[table].format(decl=decl).splitlines().index(f"  {decl},") + 1
+    assert (pkg, level) == ("requests", "LOW")
+    assert msg.startswith(f"Line {line}: dependency '{shown}' sets no minimum version")
+
+
+@pytest.mark.parametrize("table", sorted(_TABLES))
+@pytest.mark.parametrize("decl", [
+    '"requests>=2.31"', '"requests>=2.31,<3"', '"requests~=2.31"', '"requests==2.*"', '"requests>2"',
+    '"requests===2.31.0"', "\"requests>=2.31; python_version < '3.11'\"",
+    '"requests @ https://example.com/requests-2.31.tar.gz"', '"demo[dev]"', '"not a requirement ((("',
+])
+def test_a_dependency_with_a_minimum_version_is_not(tmp_path, table, decl):
+    assert _audit_pyproject(tmp_path, _TABLES[table].format(decl=decl)) == [
+        ("ALL", "OK", "Every dependency declares a minimum version.")]
+
+
+@pytest.mark.parametrize("table", ["dependencies", "dev-dependencies", "group.test.dependencies"])
+@pytest.mark.parametrize("spec, flagged", [
+    ('"*"', True), ('""', True), ('"<2"', True), ('"!=1.0"', True), ('"^1.0 || <0.5"', True),
+    ('{version = "", optional = true}', True), ('{extras = ["socks"]}', True),
+    ('[{version = "<2", python = "<3.8"}, {version = ">=2", python = ">=3.8"}]', True),
+    ('"^1.2"', False), ('"~1.2"', False), ('"~=1.2"', False), ('">= 1.2, < 2"', False), ('">=1.2 <2"', False),
+    ('"1.2.3"', False), ('"==1.2"', False), ('"=1.2"', False), ('"1.2.*"', False), ('"^1.0 || ^2.0"', False),
+    ('{version = ">=4", optional = true}', False), ('{git = "https://github.com/x/requests"}', False),
+    ('{path = "../requests"}', False), ('{url = "https://example.com/requests.whl"}', False),
+])
+def test_poetry_constraints_without_a_minimum_version(tmp_path, table, spec, flagged):
+    text = f'[tool.poetry.{table}]\npython = "*"\nrequests = {spec}\n'
+    found = _audit_pyproject(tmp_path, text)
+    if flagged:
+        (pkg, level, msg), = found
+        assert (pkg, level) == ("requests", "LOW") and msg.startswith("Line 3: dependency 'requests = ")
+    else:
+        assert found[0][1] == "OK", "python is the interpreter, not a dependency"
+
+
+def test_each_declaration_is_reported_on_its_own_line(tmp_path):
+    text = ('[project]\nname = "demo"\n[project.optional-dependencies]\n'
+            'lint = ["ruff"]\ndev = ["pytest>=8", "ruff"]\nall = ["demo[lint,dev]"]\n')
+    assert [(pkg, msg.split(":")[0]) for pkg, _, msg in _audit_pyproject(tmp_path, text)] == [
+        ("ruff", "Line 4"), ("ruff", "Line 5")]
+
+
+@pytest.mark.parametrize("text", ["", '[tool.ruff]\nline-length = 120\n', '[project]\nname = "demo"\n',
+                                  '[project]\ndependencies = "requests"\n', '[tool.poetry]\ndependencies = "x"\n'])
+def test_a_pyproject_that_declares_no_dependency(tmp_path, text):
+    assert _audit_pyproject(tmp_path, text)[0][1] == "OK"
+
+
+def test_a_pyproject_that_cannot_be_read(tmp_path):
+    from agentes.quality.dependency_auditor import DependencyAuditor
+
+    assert _audit_pyproject(tmp_path, "[project\n")[0][:2] == ("PYPROJECT.TOML", "ERROR")
+    assert DependencyAuditor.audit_pyproject_toml(str(tmp_path / "missing.toml"))[0][1] == "INFO"
+
+
+def test_the_audit_and_the_pipeline_read_pyproject_toml(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndependencies = [\n  "rich>=13,<16",\n  "requests",\n]\n', encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("-e .\n", encoding="utf-8")
+    found, = audits.audit_file(str(tmp_path / "pyproject.toml"))
+    assert (found.line, found.level, found.rule_id) == (5, "LOW", "DEPS-PIP")
+    assert found.message.startswith("[requests] Line 5: dependency 'requests' sets no minimum version")
+
+    report, _ = run_pipeline(str(tmp_path), output_dir=str(tmp_path / "rep"), prefer_bandit=False,
+                             check_vulnerabilities=False)
+    infra = next(s for s in report["stages"] if s["name"] == "infra_and_deps")
+    assert infra["files_scanned"] == 2
+    deps = [f for f in report["findings"] if f["rule_id"] == "DEPS-PIP"]
+    assert [(os.path.basename(f["file"]), f["line"]) for f in deps] == [("pyproject.toml", 5)]
 
 
 # --- Docstrings: only public API that is not documented elsewhere --------------------------
@@ -882,7 +1108,10 @@ def _fake_bandit(monkeypatch, respond):
     from agentes.quality import static_checker
 
     def run(cmd, **kwargs):
-        return types.SimpleNamespace(stdout=respond(cmd[cmd.index("-q") + 1:]))
+        after_q = cmd[cmd.index("-q") + 1:]
+        if after_q and after_q[0] == "--":
+            after_q = after_q[1:]
+        return types.SimpleNamespace(stdout=respond(after_q))
 
     monkeypatch.setattr(static_checker.StaticCodeAnalyzer, "bandit_command", staticmethod(lambda: ["bandit"]))
     monkeypatch.setattr(static_checker.subprocess, "run", run)

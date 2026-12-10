@@ -3,9 +3,10 @@ import os
 import re
 import warnings
 from dataclasses import dataclass, field
-from typing import List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 from .package_index import (
@@ -47,6 +48,71 @@ def package_dependencies(directory: str) -> Set[str]:
         except InvalidRequirement:
             continue
     return names
+
+
+# PEP 440 operators that set a minimum version: "==1.*" and "~=1.2" do too.
+_LOWER_BOUND_OPERATORS = frozenset({"==", "===", ">=", ">", "~="})
+# A Poetry constraint that sets a minimum version: ^1.2, ~1.2, ~=1.2, >=1.2, >1.2, ==1.2, =1.2 or 1.2.
+_POETRY_LOWER_BOUND_RE = re.compile(r"^(?:\^|~=?|>=?|==?)?\d")
+
+
+def _strings(value: Any) -> List[str]:
+    """The strings of a TOML array; anything else (a table, a malformed value) declares nothing."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _has_lower_bound(specifier: SpecifierSet) -> bool:
+    return any(spec.operator in _LOWER_BOUND_OPERATORS for spec in specifier)
+
+
+def _poetry_has_lower_bound(constraint: str) -> bool:
+    """Poetry's syntax: commas or spaces join conditions and '||' separates alternatives."""
+    for alternative in constraint.split("||"):
+        tokens = re.sub(r"([<>=!^~]+)\s+", r"\1", alternative).replace(",", " ").split()
+        if not any(_POETRY_LOWER_BOUND_RE.match(token) for token in tokens):
+            return False
+    return True
+
+
+def _poetry_constraints(spec: Any) -> List[str]:
+    """
+    The version constraints of a Poetry dependency. One from a git repository, a path or a
+    URL names its source instead and has none.
+    """
+    constraints = []
+    for entry in spec if isinstance(spec, list) else [spec]:
+        if not isinstance(entry, dict):
+            constraints.append(str(entry))
+        elif not any(key in entry for key in ("git", "path", "url")):
+            constraints.append(str(entry.get("version", "")))
+    return constraints
+
+
+class _LineFinder:
+    """Line numbers of declarations in a TOML file: the n-th time a text is asked for, its n-th line."""
+
+    def __init__(self, lines: List[str]) -> None:
+        self._lines = lines
+        self._asked: Dict[str, int] = {}
+
+    def find(self, key: str, pattern: "re.Pattern[str]") -> int:
+        wanted = self._asked.get(key, 0)
+        self._asked[key] = wanted + 1
+        hits = [idx for idx, line in enumerate(self._lines, 1) if pattern.search(line)]
+        return hits[wanted] if wanted < len(hits) else 0
+
+    def requirement(self, text: str) -> int:
+        return self.find(text, re.compile(r"""(["'])""" + re.escape(text) + r"\1"))
+
+    def poetry_key(self, name: str) -> int:
+        return self.find("poetry:" + name, re.compile(r"""^\s*["']?""" + re.escape(name) + r"""["']?\s*="""))
+
+
+def _no_minimum_finding(name: str, shown: str, line: int) -> Tuple[str, str, str]:
+    where = f"Line {line}: " if line else ""
+    return (name, "LOW",
+            f"{where}dependency '{shown}' sets no minimum version, so old releases, with their known "
+            "vulnerabilities, satisfy it too. Declare the oldest version that works (>=x.y).")
 
 
 @dataclass
@@ -177,6 +243,67 @@ class DependencyAuditor:
         if not findings:
             findings.append(("ALL", "OK", "Every dependency is pinned to an exact version."))
 
+        return findings
+
+    @staticmethod
+    def audit_pyproject_toml(filepath: str) -> List[Tuple[str, str, str]]:
+        """
+        Audit the dependencies a pyproject.toml declares: [project] dependencies and its extras,
+        [dependency-groups] and Poetry's dependencies and groups.
+
+        They are the package's contract, so ranges are the right way to write them: pinning
+        exact versions would keep a library from being installed alongside other packages. What
+        is flagged is a dependency with no minimum version, which old releases also satisfy.
+        Dependencies taken from a URL, a git repository or a path, and the project itself (as in
+        an extra that installs other extras), are not checked.
+        """
+        if not os.path.exists(filepath):
+            return [("N/A", "INFO", f"File {filepath} not found.")]
+        from .vulnerabilities import _load_toml
+
+        try:
+            toml = _load_toml(filepath)
+            with open(filepath, "r", encoding="utf-8") as f:
+                lines = _LineFinder(f.read().splitlines())
+        except (OSError, ValueError) as exc:
+            return [("PYPROJECT.TOML", "ERROR", f"Could not parse the file: {exc}")]
+
+        project = toml.get("project") or {}
+        own = canonicalize_name(str(project["name"])) if project.get("name") else None
+        texts = _strings(project.get("dependencies"))
+        for group in (project.get("optional-dependencies") or {}).values():
+            texts.extend(_strings(group))
+        # A group can also include another one ({include-group = "..."}), which is no requirement.
+        for group in (toml.get("dependency-groups") or {}).values():
+            texts.extend(_strings(group))
+
+        findings = []
+        for text in texts:
+            line = lines.requirement(text)
+            try:
+                req = Requirement(text)
+            except InvalidRequirement:
+                continue
+            if req.url or canonicalize_name(req.name) == own or _has_lower_bound(req.specifier):
+                continue
+            findings.append(_no_minimum_finding(req.name, text.split(";", 1)[0].strip(), line))
+
+        poetry = (toml.get("tool") or {}).get("poetry") or {}
+        tables = [poetry.get("dependencies"), poetry.get("dev-dependencies")]
+        tables.extend(group.get("dependencies") for group in (poetry.get("group") or {}).values()
+                      if isinstance(group, dict))
+        for table in tables:
+            for name, spec in (table if isinstance(table, dict) else {}).items():
+                if name.lower() == "python":
+                    continue
+                line = lines.poetry_key(name)
+                for constraint in _poetry_constraints(spec):
+                    if not _poetry_has_lower_bound(constraint):
+                        findings.append(_no_minimum_finding(name, f'{name} = "{constraint}"', line))
+                        break
+
+        if not findings:
+            findings.append(("ALL", "OK", "Every dependency declares a minimum version."))
         return findings
 
     @staticmethod

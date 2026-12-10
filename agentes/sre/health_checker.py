@@ -8,6 +8,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from .. import __version__
+from ..common.network import safe_urlopen, validate_http_url
 
 
 class SystemHealthChecker:
@@ -82,9 +83,10 @@ class SystemHealthChecker:
         """
         start = time.time()
         try:
+            validate_http_url(url)
             req = urllib.request.Request(url, method="GET", headers={"User-Agent": f"agentes-sre-health/{__version__}"})
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with safe_urlopen(req, timeout=timeout) as resp:
                     status = getattr(resp, "status", 200)
                     body_len = len(resp.read(1024))
             except urllib.error.HTTPError as exc:
@@ -101,7 +103,7 @@ class SystemHealthChecker:
                 "bytes_sampled": body_len,
                 "detail": "HTTP OK" if ok else f"Status {status} != {expect_status}",
             }
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             return {
                 "name": "http",
                 "ok": False,

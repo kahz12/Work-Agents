@@ -1,4 +1,8 @@
+import re
 from typing import Any, Dict, List, Tuple
+
+_K8S_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_UNSAFE_IMAGE_RE = re.compile(r"[\x00-\x1f\x7f\"'`\s]")
 
 
 class K8sHardening:
@@ -50,6 +54,10 @@ spec:
         """
         YAML manifest for a Pod with a hardened securityContext and resource limits.
         """
+        if not isinstance(name, str) or not _K8S_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid pod name {name!r}.")
+        if not isinstance(image, str) or not image or _UNSAFE_IMAGE_RE.search(image):
+            raise ValueError(f"Invalid container image {image!r}.")
         return K8sHardening.K8S_POD_TEMPLATE.format(name=name, image=image)
 
     @staticmethod

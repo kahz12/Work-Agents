@@ -1,10 +1,17 @@
+import ast
 import io
 import os
 import re
 import tokenize
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from ..common.secret_values import is_token_like, looks_fabricated, looks_like_prose
+from ..common.secret_values import (
+    is_auth_credential,
+    is_token_like,
+    looks_fabricated,
+    looks_like_prose,
+    names_a_location,
+)
 
 
 class ConfigManager:
@@ -92,6 +99,13 @@ class ConfigManager:
     # provider-specific patterns are already unambiguous thanks to their prefix.
     _GENERIC_PATTERN_START = len(SECRET_PATTERNS) - 3
     _COMPILED_SECRET_PATTERNS = [(re.compile(pat), desc) for pat, desc in SECRET_PATTERNS]
+
+    # A .env file writes its values without quotes ('API_KEY=Zq8v...', 'export DB_PASSWORD=...'),
+    # which the generic patterns above require. Only there: elsewhere a bare 'name=value' is as
+    # often code or a command line as a setting. The value ends at a space or a '#' comment.
+    _ENV_ASSIGNMENT_RE = re.compile(
+        r'(?i)^\s*(?:export\s+)?([A-Za-z0-9_-]*' + _SECRET_KEY_NAMES + r')\s*=\s*([^\s"\'#][^\s#]*)'
+    )
 
     _PROTECTED_ENV_KEYS = {
         "PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
@@ -189,6 +203,12 @@ class ConfigManager:
         return stripped[:60] + "..." if len(stripped) > 60 else stripped
 
     @staticmethod
+    def _is_env_file(filepath: str) -> bool:
+        """'.env', '.env.production', 'prod.env' or direnv's '.envrc', by base name."""
+        name = filepath.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return name in (".env", ".envrc") or name.startswith(".env.") or name.endswith(".env")
+
+    @staticmethod
     def _is_test_file(filepath: str) -> bool:
         """Recognise test files by their base name only; parent directories do not count."""
         name = filepath.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -197,8 +217,10 @@ class ConfigManager:
         )
 
     @staticmethod
-    def _match_secret_line(line: str, *, is_test_file: bool, is_python: bool = False,
-                           in_docstring: bool = False) -> Optional[Tuple[str, str]]:
+    def _match_secret_line(line: str, *, is_test_file: bool, is_python_code: bool = False,
+                           in_docstring: bool = False,
+                           annotation_cols: AbstractSet[int] = frozenset(),
+                           is_env_file: bool = False) -> Optional[Tuple[str, str]]:
         """
         Look for a secret in one line and return (description, masked line), or None.
 
@@ -208,71 +230,149 @@ class ConfigManager:
 
         Generic key-name matches are ignored in comments, docstrings and test files, where
         sample credentials are expected; when the value is prose ('"HASS_TOKEN": "Home
-        Assistant"'); and, in Python, when the line is a bare annotation ('auth: "AuthManager"'
-        names a type).
+        Assistant (smart home)"'); and, in Python code, when the line is a bare annotation
+        ('auth: "AuthManager"' names a type), or the value is a string the parser saw as an
+        annotation ('def f(auth: "AuthManager")'): annotation_cols holds the columns where such
+        strings start on this line. is_python_code is False for the lines inside a multi-line
+        string: they hold data (embedded YAML, INI), where that shape is a setting. In a .env
+        file (is_env_file) a value without quotes counts too, with the same filters.
         """
         is_comment = in_docstring or ConfigManager._is_comment(line)
         for pos, (pattern, desc) in enumerate(ConfigManager._COMPILED_SECRET_PATTERNS):
-            match = pattern.search(line)
-            if not match:
-                continue
             is_generic = pos >= ConfigManager._GENERIC_PATTERN_START
-            if is_generic:
-                if is_comment or is_test_file:
-                    continue
-                key, value = match.group(1), match.group(2)
-                if (
-                    key.lower() == value.strip().lower()
-                    or ConfigManager._PLACEHOLDER_RE.match(value)
-                    or ConfigManager._NAMES_A_FIELD_RE.search(key)
-                    or looks_like_prose(value, key)
-                    or (is_python and ConfigManager._is_annotation(line, match))
-                ):
-                    continue
-            elif is_test_file and looks_fabricated(match.group(0)):
+            if is_generic and (is_comment or is_test_file):
                 continue
-            return desc, ConfigManager._redact_line(line, match, is_generic)
+            # Every match, not only the first: a cleared value (a description, a hand-typed
+            # test key) must not hide a real secret later on the same line, as in minified JSON.
+            for match in pattern.finditer(line):
+                if is_generic:
+                    if ConfigManager._is_cleared_generic(line, match, is_python_code=is_python_code,
+                                                         annotation_cols=annotation_cols):
+                        continue
+                elif is_test_file and looks_fabricated(match.group(0)):
+                    continue
+                return desc, ConfigManager._redact_line(line, match, is_generic)
+        if is_env_file and not (is_comment or is_test_file):
+            match = ConfigManager._ENV_ASSIGNMENT_RE.match(line)
+            if match and not ConfigManager._is_cleared_generic(line, match, is_python_code=False):
+                return "Possible embedded secret", ConfigManager._redact_line(line, match, True)
         return None
 
-    # A forward-reference type: a dotted name, optionally subscripted or joined with '|'
-    # ('AuthManager', 'core.auth.AuthManager', 'Optional[Token]', 'Token | None').
-    _TYPE_EXPR_RE = re.compile(
-        r"^[A-Za-z_][\w.]*(?:\[[\w.\[\], |]*\])?(?:\s*\|\s*[A-Za-z_][\w.]*(?:\[[\w.\[\], |]*\])?)*$"
-    )
+    @staticmethod
+    def _is_cleared_generic(line: str, match: re.Match, *, is_python_code: bool,
+                            annotation_cols: AbstractSet[int] = frozenset()) -> bool:
+        """
+        True when a generic key-name match is not a credential (see _match_secret_line). A key
+        that names a field ('auth_header') usually holds a label, but not when its value is an
+        Authorization credential ('Basic dXNlcjpwYXNz'). A URL or a path says where a secret is
+        ('TOKEN_URL', 'SECRET_KEY_FILE'), unless it carries one (see names_a_location).
+        """
+        key, value = match.group(1), match.group(2)
+        return bool(
+            key.lower() == value.strip().lower()
+            or ConfigManager._PLACEHOLDER_RE.match(value)
+            or (ConfigManager._NAMES_A_FIELD_RE.search(key) and not is_auth_credential(value))
+            or looks_like_prose(value, key)
+            or names_a_location(value)
+            or (is_python_code and ConfigManager._is_annotation(line, match, annotation_cols))
+        )
+
+    # The pieces of a forward-reference type (see _reads_as_type). Neither has a nested
+    # quantifier, so both run in linear time on any input.
+    _TYPE_NAME_RE = re.compile(r"[A-Za-z_][\w.]*")
+    _TYPE_ARGS_RE = re.compile(r"[\w.\[\], |]*")
 
     @staticmethod
-    def _is_annotation(line: str, match: re.Match) -> bool:
+    def _reads_as_type(value: str) -> bool:
         """
-        'name: "Type"' as a statement of its own, with a type in the string. In Python that is
-        an annotation with a forward reference; a hardcoded secret is written 'name = "..."'.
+        A forward-reference type: a dotted name, optionally subscripted, or several joined with
+        '|' ('AuthManager', 'core.auth.AuthManager', 'Optional[Dict[str, Token]]', 'Token | None').
+
+        Parsed by hand rather than with one regex: a pattern that allows ']' and '|' inside the
+        brackets and also repeats on '|' backtracks exponentially, and the value comes from the
+        scanned file, which may be hostile ('A[a]|A[a]|...!' took seconds per line).
+        """
+        parts: List[str] = []
+        depth = start = 0
+        for i, char in enumerate(value):
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif char == "|" and depth == 0:
+                parts.append(value[start:i])
+                start = i + 1
+        if depth:
+            return False
+        parts.append(value[start:])
+        for part in parts:
+            part = part.strip()
+            name = ConfigManager._TYPE_NAME_RE.match(part)
+            if not name:
+                return False
+            subscript = part[name.end():]
+            if subscript and not (subscript[0] == "[" and subscript[-1] == "]"
+                                  and ConfigManager._TYPE_ARGS_RE.fullmatch(subscript[1:-1])):
+                return False
+        return True
+
+    @staticmethod
+    def _is_annotation(line: str, match: re.Match, annotation_cols: AbstractSet[int] = frozenset()) -> bool:
+        """
+        'name: "Type"' with a type in the string: an annotation with a forward reference, where
+        a hardcoded secret is written 'name = "..."'. Either the statement starts the line, or
+        the parser saw an annotation string start where the value's quote is (annotation_cols:
+        a parameter in 'def f(auth: "T")', an attribute in 'self.auth: "T"'). By column, not by
+        name: in 'def f(token: "Token", d={"token": "..."})' the dict value is no annotation.
         The value must read as a type: 'auth_token: "abcdef1234567890abcd"' is still key
         material, whatever the syntax says.
         """
         if not match.lastindex or match.lastindex < 2:
             return False
         separator = line[match.end(1):match.start(2) - 1]
-        if ":" not in separator or "=" in separator or line[:match.start(1)].strip():
+        if ":" not in separator or "=" in separator:
+            return False
+        if line[:match.start(1)].strip() and match.start(2) - 1 not in annotation_cols:
             return False
         value = match.group(2).strip()
-        return bool(ConfigManager._TYPE_EXPR_RE.match(value)) and not is_token_like(value)
+        return ConfigManager._reads_as_type(value) and not is_token_like(value)
+
+    # f-strings (3.12+) and t-strings (3.14+) arrive as START ... END tokens instead of STRING.
+    _STRING_START_TOKENS = frozenset(
+        getattr(tokenize, name) for name in ("FSTRING_START", "TSTRING_START") if hasattr(tokenize, name))
+    _STRING_END_TOKENS = frozenset(
+        getattr(tokenize, name) for name in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, name))
 
     @staticmethod
-    def _docstring_lines(text: str) -> Set[int]:
+    def _python_string_lines(text: str) -> Tuple[Set[int], Set[int]]:
         """
-        Lines (1-based) covered by bare string statements in Python source: docstrings, which
-        document rather than configure, so generic matches there are ignored like comments.
-        A string that is assigned or passed somewhere is code and keeps being scanned.
-        Empty when the source does not tokenize: every line is then treated as code.
+        Two sets of lines (1-based) of Python source:
+        - docstring lines, covered by bare string statements, which document rather than
+          configure: generic matches there are ignored like comments. A string that is assigned
+          or passed somewhere is code and keeps being scanned.
+        - lines that begin inside a multi-line string, docstring or not. Their text is data
+          (embedded YAML, INI), not Python, so 'password: "..."' there is no annotation.
+        Both are empty when the source does not tokenize: every line is then treated as code.
         """
-        lines: Set[int] = set()
+        docstrings: Set[int] = set()
+        in_string: Set[int] = set()
         try:
             tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
         except (tokenize.TokenError, SyntaxError):
-            return lines
+            return docstrings, in_string
         skip = (tokenize.NL, tokenize.COMMENT)
         statement_start = (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING)
         previous = tokenize.NEWLINE
+        open_strings: List[int] = []   # first lines of the f-strings being read, innermost last
         for i, tok in enumerate(tokens):
+            if tok.type == tokenize.STRING:
+                in_string.update(range(tok.start[0] + 1, tok.end[0] + 1))
+            elif tok.type in ConfigManager._STRING_START_TOKENS:
+                open_strings.append(tok.start[0])
+            elif tok.type in ConfigManager._STRING_END_TOKENS and open_strings:
+                in_string.update(range(open_strings.pop() + 1, tok.end[0] + 1))
             if tok.type in skip:
                 continue
             if tok.type == tokenize.STRING and previous in statement_start:
@@ -280,9 +380,41 @@ class ConfigManager:
                 while j < len(tokens) and tokens[j].type in skip:
                     j += 1
                 if j == len(tokens) or tokens[j].type in (tokenize.NEWLINE, tokenize.ENDMARKER):
-                    lines.update(range(tok.start[0], tok.end[0] + 1))
+                    docstrings.update(range(tok.start[0], tok.end[0] + 1))
             previous = tok.type
-        return lines
+        return docstrings, in_string
+
+    @staticmethod
+    def _string_annotations(text: str) -> Dict[int, Set[int]]:
+        """
+        Where string annotations start, by line: the columns (in characters) of the strings
+        that annotate parameters ('def f(self, auth: "AuthManager")', also in signatures split
+        over several lines) and attributes or variables ('self.auth: "AuthManager"'). Empty
+        when the source does not parse.
+        """
+        found: Dict[int, Set[int]] = {}
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return found
+        lines = text.split("\n")   # the line numbering of the parser and of the scan
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.arg, ast.AnnAssign)):
+                annotation = node.annotation
+                if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                    # The parser counts columns in UTF-8 bytes; the scan, in characters.
+                    line = lines[annotation.lineno - 1]
+                    col = annotation.col_offset
+                    if not line.isascii():
+                        col = len(line.encode("utf-8")[:col].decode("utf-8", errors="ignore"))
+                    found.setdefault(annotation.lineno, set()).add(col)
+        return found
+
+    # Python sources up to this size are read whole and parsed, to find docstrings, multi-line
+    # strings and annotations. Bigger ones (generated code, data dumped into a .py) and every
+    # other format are read one line at a time, so memory does not grow with the file; a big
+    # .py then has every line treated as code, as when it does not parse.
+    _MAX_PARSED_SOURCE_BYTES = 5 * 1024 * 1024
 
     @staticmethod
     def scan_file_for_secrets(filepath: str) -> List[Tuple[int, str, str]]:
@@ -293,20 +425,33 @@ class ConfigManager:
         """
         findings: List[Tuple[int, str, str]] = []
         is_test_file = ConfigManager._is_test_file(filepath)
+        is_env_file = ConfigManager._is_env_file(filepath)
         is_python = filepath.lower().endswith(".py")
         try:
-            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-            docstrings = ConfigManager._docstring_lines(text) if is_python else set()
-            # StringIO splits on '\n' only, like iterating the file did: str.splitlines() would
-            # also split on form feeds and U+2028 and shift every line number after them.
-            for idx, line in enumerate(io.StringIO(text), 1):
-                hit = ConfigManager._match_secret_line(
-                    line, is_test_file=is_test_file, is_python=is_python,
-                    in_docstring=idx in docstrings)
-                if hit is not None:
-                    desc, masked_line = hit
-                    findings.append((idx, desc, masked_line))
+            # utf-8-sig drops a leading byte order mark (Windows editors write one), which
+            # would otherwise stop the tokenizer and the parser on line 1.
+            with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
+                docstrings: Set[int] = set()
+                in_string: Set[int] = set()
+                annotations: Dict[int, Set[int]] = {}
+                lines: Iterable[str] = f
+                if is_python and os.fstat(f.fileno()).st_size <= ConfigManager._MAX_PARSED_SOURCE_BYTES:
+                    text = f.read()
+                    docstrings, in_string = ConfigManager._python_string_lines(text)
+                    annotations = ConfigManager._string_annotations(text)
+                    # StringIO splits on '\n' only, like iterating the file does:
+                    # str.splitlines() would also split on form feeds and U+2028 and shift
+                    # every line number after them.
+                    lines = io.StringIO(text)
+                for idx, line in enumerate(lines, 1):
+                    hit = ConfigManager._match_secret_line(
+                        line, is_test_file=is_test_file,
+                        is_python_code=is_python and idx not in in_string,
+                        in_docstring=idx in docstrings,
+                        annotation_cols=annotations.get(idx, frozenset()), is_env_file=is_env_file)
+                    if hit is not None:
+                        desc, masked_line = hit
+                        findings.append((idx, desc, masked_line))
         except FileNotFoundError:
             return [(0, "Read error", f"File '{filepath}' does not exist.")]
         except OSError as exc:

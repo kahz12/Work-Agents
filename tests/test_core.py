@@ -300,6 +300,55 @@ def test_systemd_flags_values_it_does_not_recognise(tmp_path):
     assert "not a value systemd accepts" in r[0][2]
 
 
+def test_systemd_reads_booleans_in_any_case_and_keywords_only_in_lowercase(tmp_path):
+    """
+    Checked against systemd 259 (systemd-analyze verify): parse_boolean() takes y/t/n/f in
+    any case, while 'ProtectHome=Read-Only' fails to parse and is ignored.
+    """
+    from agentes.hardening.service_hardening import ServiceHardening
+
+    def audit(body):
+        p = tmp_path / (str(abs(hash(body))) + ".service")
+        p.write_text("[Service]\n" + body, encoding="utf-8")
+        return ServiceHardening.audit_systemd_service(str(p))
+
+    for word in ("y", "t", "Y", "T", "On"):
+        body = (f"NoNewPrivileges={word}\nProtectSystem={word}\nProtectHome={word}\n"
+                f"PrivateTmp={word}\n")
+        assert audit(body)[0][1] == "OK", word
+    for word in ("n", "f", "N"):
+        r = audit(f"NoNewPrivileges={word}\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n")
+        assert [f[0] for f in r] == ["NoNewPrivileges"] and "disables the protection" in r[0][2], word
+    r = audit("NoNewPrivileges=yes\nProtectSystem=Strict\nProtectHome=Read-Only\n"
+              "PrivateTmp=Disconnected\n")
+    assert [f[0] for f in r] == ["ProtectSystem", "ProtectHome", "PrivateTmp"]
+    assert all("not a value systemd accepts" in f[2] for f in r)
+    assert "'ProtectHome=Read-Only'" in r[1][2]   # shown as written
+
+
+def test_systemd_keeps_the_last_value_it_accepted(tmp_path):
+    """
+    systemd applies assignments in order and skips one it cannot parse, so a typo or an empty
+    value after a valid assignment leaves that one in force (systemd 259: 'Failed to parse
+    NoNewPrivileges=ture, ignoring'). The last accepted value still decides.
+    """
+    from agentes.hardening.service_hardening import ServiceHardening
+
+    def audit(body):
+        p = tmp_path / (str(abs(hash(body))) + ".service")
+        p.write_text("[Service]\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n" + body,
+                     encoding="utf-8")
+        return [(f[0], f[2]) for f in ServiceHardening.audit_systemd_service(str(p))]
+
+    assert audit("NoNewPrivileges=yes\nNoNewPrivileges=ture\n")[0][0] == "SYSTEMD"
+    assert audit("NoNewPrivileges=yes\nNoNewPrivileges=\n")[0][0] == "SYSTEMD"
+    r = audit("NoNewPrivileges=yes\nNoNewPrivileges=no\nNoNewPrivileges=ture\n")
+    assert r[0][0] == "NoNewPrivileges" and "'NoNewPrivileges=no' disables" in r[0][1]
+    # With nothing systemd accepts, the directive is at its default: no protection.
+    r = audit("NoNewPrivileges=\n")
+    assert r[0][0] == "NoNewPrivileges" and "not a value systemd accepts" in r[0][1]
+
+
 def test_secret_scan_does_not_silence_unreadable_files(tmp_path):
     from agentes.defensive.config_manager import ConfigManager
     d = tmp_path / "i_am_a_dir"

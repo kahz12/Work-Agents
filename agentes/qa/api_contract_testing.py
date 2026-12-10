@@ -6,6 +6,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import __version__
+from ..common.network import read_bounded, safe_urlopen, validate_http_url
 from ..common.schema import validate_typed_schema
 
 
@@ -220,11 +221,12 @@ class APIContractTester:
         error = None
 
         try:
+            validate_http_url(url)
             req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method.upper())
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with safe_urlopen(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", 200)
                 resp_headers = {k: v for k, v in resp.headers.items()}
-                raw = resp.read()
+                raw = read_bounded(resp)
                 if raw:
                     try:
                         resp_data = json.loads(raw.decode("utf-8"))
@@ -233,13 +235,13 @@ class APIContractTester:
         except urllib.error.HTTPError as exc:
             status = exc.code
             resp_headers = {k: v for k, v in (exc.headers.items() if exc.headers else [])}
-            raw = exc.read() if hasattr(exc, "read") else b""
+            raw = read_bounded(exc) if hasattr(exc, "read") else b""
             try:
                 resp_data = json.loads(raw.decode("utf-8")) if raw else {}
             except (json.JSONDecodeError, UnicodeDecodeError):
                 resp_data = {"_error": str(exc)}
             error = str(exc)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             elapsed_ms = round((time.time() - start) * 1000, 2)
             return {
                 "endpoint": url,

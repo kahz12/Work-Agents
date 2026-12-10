@@ -1,5 +1,36 @@
 import ast
 import os
+from typing import List
+
+
+def _signature(args: ast.arguments) -> str:
+    """
+    The parameter names of a function as Python writes them, without annotations or defaults:
+    'a, /, b, *args, c, **kwargs', with a bare '*' before keyword-only parameters.
+    """
+    names: List[str] = [a.arg for a in args.posonlyargs]
+    if args.posonlyargs:
+        names.append("/")
+    names += [a.arg for a in args.args]
+    if args.vararg:
+        names.append("*" + args.vararg.arg)
+    elif args.kwonlyargs:
+        names.append("*")
+    names += [a.arg for a in args.kwonlyargs]
+    if args.kwarg:
+        names.append("**" + args.kwarg.arg)
+    return ", ".join(names)
+
+
+def _quoted(text: str) -> str:
+    """text as a Markdown blockquote: every line marked, so later paragraphs stay inside it."""
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+
+def _list_item(head: str, text: str) -> str:
+    """A list item with text after head. Later lines are indented so they stay in the item."""
+    first, *rest = text.splitlines() or [""]
+    return "\n".join([f"- {head}: {first}"] + [f"  {line}" if line else "" for line in rest])
 
 
 class MarkdownDocGenerator:
@@ -38,14 +69,13 @@ class MarkdownDocGenerator:
                 classes_found = True
                 c_doc = ast.get_docstring(node) or "No description."
                 lines.append(f"### Class `class {node.name}`")
-                lines.append(f"> {c_doc}")
+                lines.append(_quoted(c_doc))
                 lines.append("")
                 lines.append("#### Methods:")
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         m_doc = ast.get_docstring(item) or "No docstring."
-                        args = [a.arg for a in item.args.args]
-                        lines.append(f"- **`{item.name}({', '.join(args)})`**: {m_doc}")
+                        lines.append(_list_item(f"**`{item.name}({_signature(item.args)})`**", m_doc))
                 lines.append("")
 
         if not classes_found:
@@ -60,8 +90,7 @@ class MarkdownDocGenerator:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 funcs_found = True
                 f_doc = ast.get_docstring(node) or "No docstring."
-                args = [a.arg for a in node.args.args]
-                lines.append(f"- **`{node.name}({', '.join(args)})`**: {f_doc}")
+                lines.append(_list_item(f"**`{node.name}({_signature(node.args)})`**", f_doc))
 
         if not funcs_found:
             lines.append("*No module-level functions found.*")

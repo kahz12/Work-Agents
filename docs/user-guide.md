@@ -547,7 +547,7 @@ the JSON report.
 **5. Infrastructure and dependencies** (`infra_and_deps`)
 
 - Audits `Dockerfile`, `Dockerfile.*`, `*.dockerfile`, `*.service`, `requirements*.txt`,
-  `package.json` and every `*.yml` / `*.yaml`.
+  `pyproject.toml`, `package.json` and every `*.yml` / `*.yaml`.
 - Excludes Helm templates (YAML files inside `templates/` next to a `Chart.yaml`), which are not
   valid YAML until Helm renders them.
 - Rules in [Dockerfile](#dockerfile), [systemd](#systemd), [YAML and Kubernetes](#yaml-and-kubernetes)
@@ -767,7 +767,7 @@ Audits a single file, a directory or the headers of a URL. The type is inferred 
 |--------------------------------------------------|-----------|----------------------------------------------------------------|
 | `Dockerfile`, `Dockerfile.*`, `*.dockerfile`     | `docker`  | Root user, unpinned image, `sudo`, `chmod 777`.                |
 | `*.service`                                      | `systemd` | Isolation directives that are missing or disabled.            |
-| `requirements*.txt`, `package.json`              | `deps`    | Unpinned dependencies.                                         |
+| `requirements*.txt`, `pyproject.toml`, `package.json` | `deps` | Unpinned dependencies; in `pyproject.toml`, no minimum version. |
 | `*.yml`, `*.yaml`                                | `yaml`    | Syntax and, for `kind: Pod` manifests, the security context.   |
 | `.env`, `.env.*`, `*.env`                        | `env`     | Debug mode enabled and weak or default keys.                   |
 | `*.log`                                          | `logs`    | Tracebacks, 5xx errors, out-of-memory, authentication and connection failures. |
@@ -1035,13 +1035,18 @@ a CDN, so it needs network access to render.
 
 **`docs`** (output: `DOCS.md`)
 
-A Markdown manual with the file's modules, classes and functions and their docstrings.
+A Markdown manual with the file's modules, classes and functions and their docstrings. Each
+signature lists every parameter as Python writes it (`f(a, /, b, *args, c, **kwargs)`), without
+annotations or defaults. A source that does not parse is an error (exit code 2) and nothing is
+written.
 
 **`diagram`** (output: `diagrama.md`)
 
 A Mermaid class diagram: each class with its first five methods (and a note with how many more
-it has) and the inheritance relationships. If the output ends in `.md`, it is wrapped in a
-` ```mermaid ` block with a title, ready to render on GitHub.
+it has) and the inheritance relationships. A base is drawn by its class name: `abc.ABC` as `ABC`
+and `BaseRepo[User]` as `BaseRepo`; one computed at runtime, such as `namedtuple(...)`, is left
+out. If the output ends in `.md`, it is wrapped in a ` ```mermaid ` block with a title, ready to
+render on GitHub. A source that does not parse is an error (exit code 2) and nothing is written.
 
 #### The `tests` type
 
@@ -1572,14 +1577,15 @@ Rule in reports: `SAST-<LEVEL>` (for example `SAST-HIGH`).
 | `os.system()` or `os.popen()`                                              | CRITICAL | Command injection.                                  |
 | `subprocess.Popen/run/call` with `shell=True`                              | HIGH     |                                                     |
 | `yaml.load()` without `SafeLoader` or `CSafeLoader`                        | HIGH     | Use `yaml.safe_load`.                               |
-| `execute()` or `executemany()` with SQL built with `+`, `%`, an f-string or `.format` | HIGH | Use query parameters.                        |
+| `execute()` or `executemany()` with SQL built with `+`, `%`, an f-string or `.format` | HIGH | Use query parameters. Not flagged when every spliced value is a number (`int()`, `len()`...) or comes from a quoting helper (`quote_ident`, `escape_string`...). MEDIUM when the values are bound as parameters and only names are spliced, but HIGH again if a value is spliced inside a string literal: single quotes (`name = '{name}'`), or double quotes where a value goes, after a comparison, `LIKE` or in `VALUES (...)`/`IN (...)` (elsewhere, as in `FROM "{table}"`, they quote a name). `\'` escapes a quote only inside a word (`it\'s`); `'C:\'` ends with its quote. |
 | `requests` or `httpx` with `verify=False`                                  | HIGH     | Unverified TLS.                                     |
 | A secret written in code: assignment, annotation, dictionary key or keyword argument (`password=`, `api_key=`, `token`...) | HIGH | Not applied to test files. Ignores values shorter than 8 characters, empty, `<...>`, `$VAR`, `{...}` and fillers such as `changeme`, `your-...`, `example`, `dummy`, `xxxx`. |
 | `random.*` used to produce sensitive material (variables named with `password`, `token`, `secret`, `nonce`, `salt`, `otp`...) | HIGH | Use the `secrets` module. |
 | Bare `except:`                                                             | HIGH     | Also catches `SystemExit` and `KeyboardInterrupt`.  |
 | `except Exception: pass` (or `...`)                                        | MEDIUM   | Calibrated: reliability, not security.              |
-| `except Exception:` that discards the error                                | MEDIUM   | Not flagged if it re-raises (`raise`) or logs the traceback (`logger.exception`, `exc_info=True`). |
-| `except Exception as e:` that uses `e` (reports or stores it)              | LOW      | Common at a boundary: CLI, SDK, thread.             |
+| `except Exception:` that only returns `None` or an empty value (`{}`, `[]`, `""`, `dict()`...) | MEDIUM | The caller cannot tell the failure from a real empty result. Same topic as the SOLID rule, so it is reported once. |
+| `except Exception:` that discards the error                                | MEDIUM   | Not flagged if it re-raises (`raise`) or logs the traceback (`logger.exception`, `exc_info=True`), nor in test files. |
+| `except Exception as e:` that uses `e` (reports or stores it)              | LOW      | Common at a boundary: CLI, SDK, thread. Not flagged in test files. |
 | `hashlib.md5()` or `hashlib.sha1()` without `usedforsecurity=False`        | MEDIUM   | If it protects nothing (cache, checksums), pass `usedforsecurity=False`. |
 | `requests` or `httpx` without `timeout`                                    | MEDIUM   | Risk of hanging forever.                            |
 | `urllib.request.urlopen` without `timeout`                                 | MEDIUM   | The import is resolved: another library's `urlopen` does not count. |
@@ -1632,8 +1638,10 @@ Rule: `SECRET`. Every secret is `HIGH`. An unreadable file produces `SECRET-SCAN
 
 **Generic patterns**: a key with a credential-like name (`api_key`, `secret`, `password`,
 `passwd`, `passphrase`, `token`, `auth_token`, `credential`, `access_key`, `client_secret`,
-`private_key` and variants) assigned a quoted value, in Python, JSON, YAML or similar syntax. To
-avoid false positives, generic patterns:
+`private_key` and variants) assigned a quoted value, in Python, JSON, YAML or similar syntax.
+In `.env` files (`.env`, `.env.*`, `*.env` and direnv's `.envrc`) a value without quotes counts
+too: `API_KEY=...`, `export DB_PASSWORD=...`, up to a space or a `#` comment. To avoid false
+positives, generic patterns:
 
 - Are not applied to test files.
 - Ignore values shorter than 8 characters, empty, `<...>`, `{{...}}`, `%s`, `$VAR` or `${VAR}`,
@@ -1642,6 +1650,13 @@ avoid false positives, generic patterns:
   `true`, `false`, `test` or `demo`.
 - Ignore keys that name a field (`password_field`, `token_name`, `secret_label`...) and keys
   whose value equals their name.
+- Ignore descriptions: several words that read as text, with brackets, punctuation inside the
+  text, a capitalised sentence or label (`Long-lived token.`), or five words or more. A few
+  plain words are still a weak secret (`super secret key`, `open sesame!`), and a key named like
+  a password is never cleared, because a passphrase has spaces.
+- Ignore a URL or a path that only says where a secret is (`TOKEN_URL=https://auth.acme.io/token`,
+  `SECRET_KEY_FILE=/run/secrets/key`), unless it carries one: a user and password before `@`, a
+  query (`?token=...`) or a path part that looks like a key, as webhook URLs have.
 
 In every case comment lines (`#`, `//`, `-- `, `;`, `/*`, `* `) are skipped and only one finding
 is reported per line, from the most specific pattern.
@@ -1652,12 +1667,22 @@ Rule: `DOCKERFILE`.
 
 | Condition                                              | Severity | Line  |
 |--------------------------------------------------------|----------|-------|
-| No `USER` instruction with a non-root user             | HIGH     | 0     |
+| The final stage has no `USER` with a non-root user     | HIGH     | 0     |
 | `USER root` or `USER 0`                                | HIGH     | yes   |
 | `USER` without a user                                  | HIGH     | yes   |
 | `FROM` without an image                                | HIGH     | yes   |
-| `sudo` or `chmod 777`                                  | HIGH     | yes   |
+| `sudo`, or `chmod 777` (also `-R 777` and `0777`)      | HIGH     | yes   |
 | `FROM` with `:latest` or no version tag                | MEDIUM   | yes   |
+
+Instructions are read in any case (`from`, `User`), and a line that continues the one before it
+(`\` at the end) belongs to that instruction. The container runs the last stage: a `USER` in a
+build stage does not make it non-root, while `FROM <earlier stage>` keeps that stage's `USER`.
+`FROM scratch`, `FROM <earlier stage>` and images pinned by digest (`@sha256:...`) need no tag,
+and `--platform=...` is skipped. In `localhost:5000/app` the `:5000` is a registry port, not a
+tag, so the image is reported as unpinned. A `FROM` that uses a build argument (`FROM $BASE`,
+`FROM python:${PY}`) is judged with the defaults of the `ARG` lines before the first `FROM`, the
+only ones Docker applies to `FROM`; if one has no default, its value comes from `--build-arg` and
+the image is not judged.
 
 ### systemd
 
@@ -1670,11 +1695,15 @@ Rule: `SYSTEMD`. Commented-out lines are ignored: a commented directive protects
 | `ProtectHome`      | `true`, `read-only` or `tmpfs` | MEDIUM                    |
 | `PrivateTmp`       | `true` or `disconnected` | LOW                             |
 
-`true` may be written in any form systemd accepts: `true`, `yes`, `on` or `1`.
-`ProtectHome=read-only` and `tmpfs` are deliberate settings (a service that lives under `/home`
-cannot use `true`) and are not flagged. A directive counts as disabled with `false`, `no`,
-`off`, `0` or an empty value, and also with a value systemd does not recognise (such as `ture`),
-because systemd ignores it.
+`true` may be written in any form systemd accepts, in any case: `true`, `yes`, `y`, `t`, `on`
+or `1`. The other values (`strict`, `full`, `read-only`, `tmpfs`, `disconnected`) count only in
+lowercase, because systemd rejects `ProtectHome=Read-Only`. `ProtectHome=read-only` and `tmpfs`
+are deliberate settings (a service that lives under `/home` cannot use `true`) and are not
+flagged. A directive counts as disabled with `false`, `no`, `n`, `f`, `off` or `0`, and also
+when no assignment has a value systemd recognises (such as `ture`, or an empty value), because
+systemd ignores those. When a directive is assigned more than once, the last value systemd
+accepts is the one in force, as in systemd itself: `NoNewPrivileges=yes` followed by
+`NoNewPrivileges=ture` is still on.
 
 ### YAML and Kubernetes
 
@@ -1738,12 +1767,20 @@ characters.
 |---------------------|-------------------------------------------|------------|----------|
 | `requirements*.txt` | No version                                | `DEPS-PIP` | MEDIUM   |
 | `requirements*.txt` | `>=` or `~=`                              | `DEPS-PIP` | LOW      |
+| `pyproject.toml`    | No minimum version (`requests`, `requests<3`, Poetry's `"*"`) | `DEPS-PIP` | LOW |
+| `pyproject.toml`    | Invalid TOML                              | `DEPS-PIP` | ERROR    |
 | `package.json`      | Version with `^`, `~` or `*`              | `DEPS-NPM` | MEDIUM   |
 | `package.json`      | Invalid JSON                              | `DEPS-NPM` | ERROR    |
 
 A `>=` or `~=` is not flagged when the `pyproject.toml` in the same directory declares that
 dependency: the requirements.txt copies the package's contract, and a library must not pin exact
 versions. To pin them in an application, use a lock file or `agentes fix`.
+
+For the same reason, in `pyproject.toml` (`[project]` dependencies and extras,
+`[dependency-groups]` and Poetry's dependencies and groups) a range is fine, with or without an
+upper bound; what is flagged is a dependency with no minimum version, which old releases with
+known vulnerabilities also satisfy. A dependency taken from a URL, a git repository or a path,
+the project itself (an extra that installs other extras) and `python` in Poetry are not checked.
 
 Known vulnerabilities are a separate rule (`VULN-<id>`), described in [`vulns`](#vulns). When a
 manifest cannot be read during that lookup, it is reported as `VULN-READ-ERROR` at level `ERROR`.
@@ -1762,7 +1799,7 @@ Rule: `SOLID-<principle>`.
 | `STATE-SAFETY`       | Use of `global`                                                    | MEDIUM   |
 | `EXCEPTION-HYGIENE`  | Bare `except:`                                                     | HIGH     |
 | `EXCEPTION-HYGIENE`  | `except` that only does `pass` or `...`                            | HIGH (MEDIUM in the pipeline) |
-| `EXCEPTION-HYGIENE`  | Broad catch that silently returns `None`                           | HIGH (MEDIUM in the pipeline) |
+| `EXCEPTION-HYGIENE`  | Broad catch that silently returns `None` or an empty value (`{}`, `[]`, `""`...) | HIGH (MEDIUM in the pipeline) |
 | `EXCEPTION-HYGIENE`  | `raise NewException()` inside `except` without `from exc`          | HIGH     |
 | `DATA-CONTRACT`      | `@dataclass` without `slots=True`                                  | LOW      |
 
@@ -2047,17 +2084,17 @@ jobs:
       contents: read
       security-events: write        # required to upload SARIF
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - run: pip install "git+https://github.com/kahz12/Work-Agents.git"
+      - run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
       - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         if: always()
         with:
           sarif_file: reports/pipeline.sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: audit
@@ -2067,7 +2104,7 @@ jobs:
 - `if: always()` uploads the report even when the previous step fails because of findings.
 - Findings appear in the Security tab and as annotations on pull requests.
 - To install Bandit, use
-  `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git"`. Whatever
+  `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git@v3.2.3"`. Whatever
   engine you used to generate the baseline, use it in CI as well (this repository uses
   `--no-bandit` in both), because Bandit and the AST engine do not produce exactly the same
   findings.
@@ -2078,7 +2115,7 @@ jobs:
 audit:
   image: python:3.12-slim
   script:
-    - pip install "git+https://github.com/kahz12/Work-Agents.git"
+    - pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
     - agentes pipeline . -o reports --baseline .agentes-baseline.json
   artifacts:
     when: always

@@ -170,13 +170,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 def cmd_secrets(args: argparse.Namespace) -> int:
     """Look for keys, tokens and credentials embedded in code and configuration."""
-    from ..common.orchestrator import _iter_secret_scan_files
+    from ..common.orchestrator import _iter_secret_scan_files, scan_escaped_symlinks
 
     target = require_path(args.path)
     files = [target] if os.path.isfile(target) else _iter_secret_scan_files(target, python_files(target))
     findings: List[Finding] = []
     for fp in files:
         findings.extend(audits.scan_secrets(fp))
+    if os.path.isdir(target):
+        findings.extend(scan_escaped_symlinks(target))
     findings, silenced = drop_inline(findings)
     code = 1 if findings else 0
 
@@ -196,9 +198,11 @@ def cmd_secrets(args: argparse.Namespace) -> int:
 
 
 def _audit_headers(url: str) -> List[Finding]:
+    from ..common.network import safe_urlopen
+
     req = urllib.request.Request(url, headers={"User-Agent": f"agentes-cli/{__version__}"})
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310 - the caller only passes http(s) URLs
+        with safe_urlopen(req, timeout=8) as resp:
             headers = dict(resp.headers.items())
     except urllib.error.HTTPError as exc:
         headers = dict(exc.headers.items()) if exc.headers else {}
@@ -209,17 +213,22 @@ def _audit_headers(url: str) -> List[Finding]:
 
 def _audit_directory(target: str) -> Tuple[List[Finding], int]:
     """Infrastructure and dependencies as in the pipeline, plus every .env file and log in the tree."""
-    from ..common.orchestrator import _should_skip_dir, audit_infra_and_deps
+    from ..common.orchestrator import _should_skip_dir, audit_infra_and_deps, is_escaped_symlink
 
     infra, count = audit_infra_and_deps(target)
     findings = [Finding.from_dict(f) for f in infra]
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if not _should_skip_dir(dirpath, d)]
+        dirnames[:] = [
+            d for d in dirnames
+            if not _should_skip_dir(dirpath, d) and not is_escaped_symlink(os.path.join(dirpath, d), target)
+        ]
         for fn in sorted(filenames):
             kind = audits.detect_kind(fn)
             if kind in ("env", "logs"):
-                findings.extend(audits.audit_file(os.path.join(dirpath, fn), kind))
-                count += 1
+                fp = os.path.join(dirpath, fn)
+                if not is_escaped_symlink(fp, target):
+                    findings.extend(audits.audit_file(fp, kind))
+                    count += 1
     return findings, count
 
 

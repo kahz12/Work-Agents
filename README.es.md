@@ -119,9 +119,9 @@ red; `--no-color` o `NO_COLOR` para desactivar el color.
 ## Integración continua
 
 ```yaml
-- run: pip install "git+https://github.com/kahz12/Work-Agents.git"
+- run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
 - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
-- uses: github/codeql-action/upload-sarif@v3
+- uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
   if: always()
   with:
     sarif_file: reports/pipeline.sarif

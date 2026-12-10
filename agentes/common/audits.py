@@ -34,7 +34,7 @@ def detect_kind(path: str) -> Optional[str]:
         return "docker"
     if low.endswith(".service"):
         return "systemd"
-    if (low.startswith("requirements") and low.endswith(".txt")) or fn == "package.json":
+    if (low.startswith("requirements") and low.endswith(".txt")) or fn in ("package.json", "pyproject.toml"):
         return "deps"
     if low.endswith((".yml", ".yaml")):
         return "yaml"
@@ -66,8 +66,12 @@ def audit_dependencies(path: str) -> List[Finding]:
     if os.path.basename(path) == "package.json":
         return [Finding(path, 0, level, f"[{pkg}] {msg}", "DEPS-NPM")
                 for pkg, level, msg in DependencyAuditor.audit_package_json(path) if _keep(level)]
+    if os.path.basename(path) == "pyproject.toml":
+        rows = DependencyAuditor.audit_pyproject_toml(path)
+    else:
+        rows = DependencyAuditor.audit_requirements_txt(path)
     return [Finding(path, _line_from_message(msg), level, f"[{pkg}] {msg}", "DEPS-PIP")
-            for pkg, level, msg in DependencyAuditor.audit_requirements_txt(path) if _keep(level)]
+            for pkg, level, msg in rows if _keep(level)]
 
 
 def audit_yaml(path: str) -> List[Finding]:
@@ -168,7 +172,7 @@ def audit_file(path: str, kind: Optional[str] = None) -> List[Finding]:
 # refactor.code_metrics and Bandit; rewording one of those messages means updating this table.
 
 _TOPICS = [
-    ("exception-swallow", re.compile(r"Try, Except, (Pass|Continue)|silences|silently returns None", re.I)),
+    ("exception-swallow", re.compile(r"Try, Except, (Pass|Continue)|silences|silently returns", re.I)),
     ("broad-except", re.compile(r"Use of 'except Exception:'|except Exception\b.*specific", re.I)),
     ("bare-except", re.compile(r"bare 'except:'", re.I)),
     ("mutable-default", re.compile(r"mutable\s+default\s+(?:argument|parameter)", re.I)),

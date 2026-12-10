@@ -2,13 +2,15 @@ import ast
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
+from ..common.handlers import silent_return
 from ..common.imports import ImportMap, attr_chain
-from ..common.secret_values import looks_like_prose
+from ..common.secret_values import looks_like_prose, names_a_location
 
 
 def _is_test_file(filepath: str) -> bool:
@@ -83,7 +85,14 @@ def _uses_name(body: List[ast.stmt], name: Optional[str]) -> bool:
 
 # Calls whose result is safe to splice into SQL text: numbers, and identifier quoting.
 _SQL_NUMERIC_CALLS = frozenset({"int", "float", "len", "bool"})
-_SQL_QUOTING_WORDS = ("quote", "escape")
+# Quoting helpers are recognised by how their name starts ('_quote_ident', 'quote_identifier',
+# 'escape_string'), never by a substring: 'unquote' decodes %27 into a quote, 'unescape' undoes
+# escaping, and plain 'quote'/'escape' are shlex.quote, re.escape or html.escape, none of which
+# makes a value safe for SQL.
+_SQL_QUOTING_PREFIXES = ("quote_", "escape_")
+# Helpers with that prefix that escape for a URL or for HTML, plus the modules that hold them.
+_NOT_SQL_QUOTING_CALLS = frozenset({"quote_plus", "quote_from_bytes", "escape_silent"})
+_NOT_SQL_QUOTING_MODULES = frozenset({"re", "html", "shlex", "urllib", "markupsafe", "xml"})
 
 
 def _is_sql_safe_piece(node: ast.AST) -> bool:
@@ -97,25 +106,210 @@ def _is_sql_safe_piece(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
-    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    return name in _SQL_NUMERIC_CALLS or any(word in name.lower() for word in _SQL_QUOTING_WORDS)
+    if isinstance(func, ast.Name):
+        name = func.id
+    elif isinstance(func, ast.Attribute):
+        name = func.attr
+        if attr_chain(func.value).split(".")[0] in _NOT_SQL_QUOTING_MODULES:
+            return False
+    else:
+        return False
+    if name in _SQL_NUMERIC_CALLS:
+        return True
+    name = name.lstrip("_").lower()
+    return name.startswith(_SQL_QUOTING_PREFIXES) and name not in _NOT_SQL_QUOTING_CALLS
 
 
-def _sql_construction(node: ast.AST) -> Optional[str]:
-    """How a SQL statement was assembled by hand, or None for a literal or a plain variable."""
+# printf placeholders (%s, %(name)s, %d) and str.format fields ({}, {0}, {name!r}); '%%', '{{'
+# and '}}' are literal text. Group 1 is the key of a '%(name)s' placeholder.
+_PERCENT_FIELD_RE = re.compile(r"%(?:\(([^)]*)\))?[-+ #0-9.]*[sdifrxXeEgGcoa]")
+_FORMAT_FIELD_RE = re.compile(r"\{[^{}]*\}")
+
+
+def _percent_fields(node: ast.BinOp, text: str) -> Iterator[Tuple[int, int, Optional[ast.AST]]]:
+    """
+    (start, end, value) for each placeholder of 'text % values', its span in text and what
+    fills it: by key for '%(name)s', in order otherwise. The value is None when it cannot be told.
+    """
+    values, index = node.right, 0
+    unpacked = isinstance(values, ast.Tuple) and any(isinstance(e, ast.Starred) for e in values.elts)
+    for field in _PERCENT_FIELD_RE.finditer(text):
+        key, value = field.group(1), None
+        if key is not None:
+            if isinstance(values, ast.Dict):
+                value = next((v for k, v in zip(values.keys, values.values)
+                              if isinstance(k, ast.Constant) and k.value == key), None)
+        else:
+            if isinstance(values, ast.Tuple):
+                if not unpacked and index < len(values.elts):
+                    value = values.elts[index]
+            elif index == 0:
+                value = values
+            index += 1
+        yield field.start(), field.end(), value
+
+
+def _format_fields(node: ast.Call, text: str) -> Iterator[Tuple[int, int, Optional[ast.AST]]]:
+    """
+    (start, end, value) for each field of 'text.format(...)': '{}' takes the next
+    positional argument, '{0}' one by position, '{name}' a keyword. The value is None when it
+    cannot be told: unpacked arguments, or '{0.attr}' and '{0[key]}', which splice a part of it.
+    """
+    unpacked = any(isinstance(a, ast.Starred) for a in node.args)
+    index = 0
+    for field in _FORMAT_FIELD_RE.finditer(text):
+        name = re.split(r"[!:]", field.group(0)[1:-1], maxsplit=1)[0]
+        if not name:
+            name = str(index)
+            index += 1
+        value: Optional[ast.AST] = None
+        if name.isdigit():
+            if not unpacked and int(name) < len(node.args):
+                value = node.args[int(name)]
+        elif name.isidentifier():   # not '0.attr' or 'name[key]'
+            value = next((kw.value for kw in node.keywords if kw.arg == name), None)
+        yield field.start(), field.end(), value
+
+
+class _Splice(NamedTuple):
+    """A value spliced into SQL text (None when it cannot be told which one)."""
+    value: Optional[ast.AST]
+
+
+# What a double-quoted string follows when it holds a value rather than a name. MySQL (and
+# SQLite, as a fallback) read "..." as a string, PostgreSQL and standard SQL as an identifier:
+# 'name = "{name}"' and 'VALUES ("{a}", "{b}")' are values in any dialect that accepts them,
+# 'FROM "{table}"' is a name. A comparison, LIKE, or a VALUES (...) or IN (...) list.
+_SQL_VALUE_BEFORE_RE = re.compile(
+    r"(?:[=<>]|\bI?LIKE|\b(?:VALUES|IN)\s*\((?:[^()]*,)?)\s*$", re.IGNORECASE)
+# How much of the text before a quote is enough to tell its position.
+_SQL_CONTEXT_CHARS = 200
+
+
+def _inside_literals(segments: Sequence[Union[str, _Splice]]) -> List[Tuple[bool, Optional[ast.AST]]]:
+    """
+    For each splice in a SQL text, whether it lands inside a string literal: a single-quoted
+    one, or a double-quoted one where a value goes (see _SQL_VALUE_BEFORE_RE).
+
+    '' and "" escape a quote, as in standard SQL. A backslash escapes the next character only
+    when standard SQL could not mean it: '\\\\' is one backslash in MySQL, and "\\'" escapes
+    the quote inside a word ('it\\'s', 'O\\'Brien'), where standard SQL would end the literal
+    in mid-word. 'C:\\' ends with its quote, as in standard SQL.
+    """
+    found: List[Tuple[bool, Optional[ast.AST]]] = []
+    quote = ""                  # the quote of the literal being read, or "" outside literals
+    double_holds_value = False
+    before = ""                 # the end of the text read so far, splices written as 'x'
+    for segment in segments:
+        if isinstance(segment, _Splice):
+            found.append((quote == "'" or (quote == '"' and double_holds_value), segment.value))
+            before = (before + "x")[-_SQL_CONTEXT_CHARS:]
+            continue
+        i = 0
+        while i < len(segment):
+            char = segment[i]
+            if not quote:
+                if char in "'\"":
+                    quote = char
+                    context = (before + segment[:i])[-_SQL_CONTEXT_CHARS:]
+                    double_holds_value = char == '"' and bool(_SQL_VALUE_BEFORE_RE.search(context))
+            elif char == "\\" and segment[i + 1:i + 2] == "\\":
+                i += 1
+            elif char == "\\" and segment[i + 1:i + 2] == quote and segment[i + 2:i + 3].isalnum():
+                i += 1
+            elif char == quote:
+                quote = ""
+            i += 1
+        before = (before + segment)[-_SQL_CONTEXT_CHARS:]
+    return found
+
+
+def _spliced_values(node: ast.AST) -> Optional[List[Tuple[bool, Optional[ast.AST]]]]:
+    """
+    The values spliced into a SQL string built by hand, each with whether it lands inside a
+    string literal (see _inside_literals): "name = '{name}'", "LIKE '%{q}%'",
+    "name = '" + name + "'". A value is None when it cannot be told which one fills a field
+    (see _percent_fields, _format_fields).
+
+    None when the text itself is not written out ('template % values', 'TEMPLATE.format(x)')
+    or node is no construction (a literal, a plain variable).
+    """
+    segments: List[Union[str, _Splice]] = []
+    if isinstance(node, ast.JoinedStr) or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)):
+        # Concatenated pieces and f-strings, also nested: "SELECT * FROM t WHERE " + f"a = '{a}'".
+        pieces: List[ast.AST] = []
+        stack: List[ast.AST] = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+                stack.extend((current.right, current.left))
+            elif isinstance(current, ast.JoinedStr):
+                stack.extend(reversed(current.values))
+            elif isinstance(current, ast.FormattedValue):
+                pieces.append(current.value)
+            else:
+                pieces.append(current)
+        for piece in pieces:
+            is_text = isinstance(piece, ast.Constant) and isinstance(piece.value, str)
+            segments.append(piece.value if is_text else _Splice(piece))
+        return _inside_literals(segments)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        template, find_fields = node.left, _percent_fields
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        template, find_fields = node.func.value, _format_fields
+    else:
+        return None
+    if not (isinstance(template, ast.Constant) and isinstance(template.value, str)):
+        return None
+    text = template.value.replace("%%", "").replace("{{", "").replace("}}", "")
+    last = 0
+    for start, end, value in find_fields(node, text):
+        segments += [text[last:start], _Splice(value)]
+        last = end
+    segments.append(text[last:])
+    return _inside_literals(segments)
+
+
+def _is_safe_value(value: Optional[ast.AST]) -> bool:
+    return value is not None and _is_sql_safe_piece(value)
+
+
+def _splices_inside_quotes(node: ast.AST) -> bool:
+    """
+    True when a value is spliced inside a SQL string literal ('{name}', or "{name}" where a
+    value goes). That is where a value goes, never a table or column name, so binding other
+    parameters does not make it any less injectable. A value that a quoting helper escaped, or
+    a number, is safe there ("name = '{conn.escape_string(name)}'").
+    """
+    return any(inside and not _is_safe_value(value) for inside, value in _spliced_values(node) or [])
+
+
+def _construction_kind(node: ast.AST) -> Optional[str]:
+    """How a string is built, as the findings name it, or None when it is not built by hand."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return "string concatenation"
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
         return "dynamic formatting (%)"
     if isinstance(node, ast.JoinedStr):
-        # f"SELECT * FROM {_quote_ident(t)} LIMIT {int(n)}" splices only safe pieces.
-        pieces = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
-        if all(_is_sql_safe_piece(p) for p in pieces):
-            return None
         return "f-string"
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         return "dynamic formatting (.format)"
     return None
+
+
+def _sql_construction(node: ast.AST) -> Optional[str]:
+    """
+    How a SQL statement was assembled by hand, or None for a literal, a plain variable, or a
+    statement that splices only safe values, whatever the syntax: f"... {int(n)}",
+    "... " + quote_ident(t), "... %d" % int(n) and "... {}".format(len(rows)) are all fine.
+    """
+    how = _construction_kind(node)
+    if how is None:
+        return None
+    values = _spliced_values(node)
+    if values is not None and all(_is_safe_value(value) for _, value in values):
+        return None
+    return how
 
 
 # --- Rule constants -------------------------------------------------------------------------
@@ -155,6 +349,10 @@ BROAD_EXCEPT = "Use of 'except Exception:'. Catch more specific exceptions inste
 BROAD_EXCEPT_REPORTED = (
     "Use of 'except Exception:' that reports the error. Acceptable at a boundary (CLI, SDK, thread); "
     "elsewhere, catch more specific exceptions."
+)
+BROAD_EXCEPT_SILENT_RETURN = (
+    "Use of 'except Exception:' that silently returns {value}, hiding the error. "
+    "Catch more specific exceptions, or log the error."
 )
 TOCTOU = (
     "Possible TOCTOU race condition: 'os.path.exists' followed by 'open()' for writing. "
@@ -342,15 +540,21 @@ def _rule_bare_except(state: AnalysisState, node: ast.ExceptHandler) -> None:
 
 def _rule_broad_except(state: AnalysisState, node: ast.ExceptHandler) -> None:
     """
-    Grade `except Exception` by what the handler does with the error: silencing it is the
-    serious case; reporting it is normal at a boundary; re-raising it or logging the traceback
-    hides nothing, so it is not flagged.
+    Grade `except Exception` by what the handler does with the error: silencing it, or
+    returning an empty value in its place, is the serious case; reporting it is normal at a
+    boundary; re-raising it or logging the traceback hides nothing, so it is not flagged.
+
+    In a test, catching Exception is how the test checks what gets through, and its assertions
+    decide the result: only a handler that makes the error vanish is reported there.
     """
     if not (isinstance(node.type, ast.Name) and node.type.id == "Exception"):
         return
+    returned = silent_return(node.body)
     if _is_silencing_body(node.body):
         state.issue(node.lineno, "HIGH", "Use of 'except Exception: pass', which silences errors.")
-    elif _propagates_or_logs(node.body):
+    elif returned is not None:
+        state.issue(node.lineno, "MEDIUM", BROAD_EXCEPT_SILENT_RETURN.format(value=returned))
+    elif state.is_test or _propagates_or_logs(node.body):
         return
     elif _uses_name(node.body, node.name):
         state.issue(node.lineno, "LOW", BROAD_EXCEPT_REPORTED)
@@ -529,10 +733,11 @@ def _attr_sql(state: AnalysisState, node: ast.Call, attr: str, owner: Optional[s
     how = _sql_construction(node.args[0])
     if not how:
         return True
-    if _binds_parameters(node):
+    if _binds_parameters(node) and not _splices_inside_quotes(node.args[0]):
         # The author already binds the values; what is spliced is usually a column or table
         # name. Still worth a look (dict keys from a request would be injectable), but it is
-        # not the classic value-in-the-string injection.
+        # not the classic value-in-the-string injection. A value spliced between quotes is
+        # exactly that injection, whatever else is bound.
         state.issue(node.lineno, "MEDIUM",
                     f"Possible SQL injection: {how} in execute(), although the values are bound as "
                     "parameters. Check that the spliced names do not come from user input.")
@@ -546,16 +751,20 @@ _SQL_PARAMETER_KEYWORDS = frozenset({"parameters", "params", "args", "vars"})
 
 
 def _binds_parameters(node: ast.Call) -> bool:
-    """execute(sql, values) with values that are not an empty literal."""
+    """
+    execute(sql, values) with values that may hold something: a non-empty literal collection,
+    or an expression (a variable, a call), usually a list built up before the call. A constant
+    ("", 0, None) binds nothing.
+    """
     values: Optional[ast.AST] = node.args[1] if len(node.args) > 1 else next(
         (kw.value for kw in node.keywords if kw.arg in _SQL_PARAMETER_KEYWORDS), None)
-    if values is None:
+    if values is None or isinstance(values, ast.Constant):
         return False
-    if isinstance(values, (ast.Tuple, ast.List)):
+    if isinstance(values, (ast.Tuple, ast.List, ast.Set)):
         return bool(values.elts)
     if isinstance(values, ast.Dict):
         return bool(values.keys)
-    return not (isinstance(values, ast.Constant) and values.value is None)
+    return True
 
 
 def _attr_jinja(state: AnalysisState, node: ast.Call, attr: str, owner: Optional[str]) -> bool:
@@ -611,7 +820,7 @@ def _is_real_secret_value(node: Optional[ast.AST], name: str = "") -> bool:
     if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
         return False
     val = node.value.strip()
-    if len(val) < 8 or looks_like_prose(val, name):
+    if len(val) < 8 or looks_like_prose(val, name) or names_a_location(val):
         return False
     low = val.lower()
     if any(low.startswith(r) or low == r for r in _PLACEHOLDERS):
@@ -769,8 +978,9 @@ def _run_bandit(command: List[str], chunk: List[str]) -> Optional[Dict[str, Any]
     other than a JSON object. Files in that chunk are then covered by the AST engine alone.
     """
     try:
+        # "--" ends option parsing so a relative path beginning with "-" is never read as a flag.
         proc = subprocess.run(
-            [*command, "-f", "json", "-q", *chunk],
+            [*command, "-f", "json", "-q", "--", *chunk],
             capture_output=True,
             text=True,
             timeout=60,

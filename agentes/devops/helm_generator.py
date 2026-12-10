@@ -1,4 +1,8 @@
 import os
+import re
+
+_CHART_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_UNSAFE_IMAGE_RE = re.compile(r"[\x00-\x1f\x7f\"'`\s]")
 
 
 class HelmGenerator:
@@ -87,6 +91,13 @@ spec:
         image_repo may carry a tag ("myorg/api:1.2.0"); it is split into repository and tag,
         and the tag defaults to 1.0.0.
         """
+        if not isinstance(chart_name, str) or not _CHART_NAME_RE.fullmatch(chart_name):
+            raise ValueError(f"Invalid chart_name {chart_name!r}.")
+        if not isinstance(image_repo, str) or not image_repo or _UNSAFE_IMAGE_RE.search(image_repo):
+            raise ValueError(f"Invalid image_repo {image_repo!r}.")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ValueError(f"port must be an integer between 1 and 65535, got {port!r}.")
+
         # Split "repository:tag", taking care with private registries whose host includes a
         # port ("registry:5000/team/api:1.2"): only a colon after the last "/" starts a tag.
         repo, tag = image_repo, "1.0.0"

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
-from ..common.network import is_offline
+from ..common.network import is_offline, read_bounded, safe_urlopen
 
 PWNED_RANGE_URL = "https://api.pwnedpasswords.com/range/{prefix}"
 
@@ -103,9 +103,11 @@ def year(password: str) -> Optional[str]:
 def pwned_count(password: str, *, timeout: float = 5.0) -> Optional[int]:
     """
     How many times the password appears in known breaches (Have I Been Pwned).
-    0 when it does not appear; None when the lookup failed or offline mode is on.
+    0 when it does not appear; None when the lookup failed, offline mode is on, or input is oversized.
     """
     if is_offline():
+        return None
+    if not isinstance(password, str) or not password or len(password.encode("utf-8")) > 1024:
         return None
     # The range API is keyed by SHA-1. It protects nothing here, it only identifies the password.
     digest = hashlib.sha1(password.encode("utf-8"), usedforsecurity=False).hexdigest().upper()
@@ -116,8 +118,8 @@ def pwned_count(password: str, *, timeout: float = 5.0) -> Optional[int]:
         headers={"User-Agent": "agentes-devsecops", "Add-Padding": "true"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
-            body = resp.read().decode("utf-8", errors="replace")
+        with safe_urlopen(req, timeout=timeout) as resp:
+            body = read_bounded(resp, max_bytes=2 * 1024 * 1024).decode("utf-8", errors="replace")
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return None
     for line in body.splitlines():

@@ -592,7 +592,7 @@ el que aparece en el informe JSON.
 **5. Infraestructura y dependencias** (`infra_and_deps`)
 
 - Audita `Dockerfile`, `Dockerfile.*`, `*.dockerfile`, `*.service`, `requirements*.txt`,
-  `package.json` y todo `*.yml` / `*.yaml`.
+  `pyproject.toml`, `package.json` y todo `*.yml` / `*.yaml`.
 - Excluye las plantillas de Helm (archivos YAML dentro de `templates/` junto a un `Chart.yaml`),
   que no son YAML válido hasta que Helm las procesa.
 - Reglas en [Dockerfile](#dockerfile), [systemd](#systemd), [YAML y Kubernetes](#yaml-y-kubernetes)
@@ -813,7 +813,7 @@ nombre:
 |--------------------------------------------------|-----------|----------------------------------------------------------------|
 | `Dockerfile`, `Dockerfile.*`, `*.dockerfile`     | `docker`  | Usuario root, imagen sin versión, `sudo`, `chmod 777`.         |
 | `*.service`                                      | `systemd` | Directivas de aislamiento que faltan o están desactivadas.     |
-| `requirements*.txt`, `package.json`              | `deps`    | Dependencias sin versión fija.                                 |
+| `requirements*.txt`, `pyproject.toml`, `package.json` | `deps` | Dependencias sin versión fija; en `pyproject.toml`, sin versión mínima. |
 | `*.yml`, `*.yaml`                                | `yaml`    | Sintaxis y, en manifiestos `kind: Pod`, el contexto de seguridad. |
 | `.env`, `.env.*`, `*.env`                        | `env`     | Depuración activa y claves débiles o por defecto.              |
 | `*.log`                                          | `logs`    | Trazas de excepción, errores 5xx, falta de memoria, fallos de autenticación y de conexión. |
@@ -1081,13 +1081,19 @@ desde un CDN, así que necesita conexión para mostrarse.
 
 **`docs`** (salida: `DOCS.md`)
 
-Manual en Markdown con los módulos, clases y funciones del archivo y sus docstrings.
+Manual en Markdown con los módulos, clases y funciones del archivo y sus docstrings. Cada firma
+muestra todos los parámetros como los escribe Python (`f(a, /, b, *args, c, **kwargs)`), sin
+anotaciones ni valores por defecto. Un archivo que no compila es un error (código de salida 2)
+y no se escribe nada.
 
 **`diagram`** (salida: `diagrama.md`)
 
 Diagrama de clases en Mermaid: cada clase con sus primeros cinco métodos (y una nota con
-cuántos más tiene) y las relaciones de herencia. Si la salida termina en `.md`, se envuelve en
-un bloque ` ```mermaid ` con un título, listo para verse en GitHub.
+cuántos más tiene) y las relaciones de herencia. Cada base se dibuja con su nombre de clase:
+`abc.ABC` como `ABC` y `BaseRepo[User]` como `BaseRepo`; una que se calcula al ejecutar, como
+`namedtuple(...)`, se omite. Si la salida termina en `.md`, se envuelve en un bloque
+` ```mermaid ` con un título, listo para verse en GitHub. Un archivo que no compila es un error
+(código de salida 2) y no se escribe nada.
 
 #### Tipo `tests`
 
@@ -1622,14 +1628,15 @@ Regla en los informes: `SAST-<LEVEL>` (por ejemplo `SAST-HIGH`).
 | `os.system()` u `os.popen()`                                               | CRITICAL  | Inyección de comandos.                              |
 | `subprocess.Popen/run/call` con `shell=True`                               | HIGH      |                                                     |
 | `yaml.load()` sin `SafeLoader` ni `CSafeLoader`                            | HIGH      | Usa `yaml.safe_load`.                               |
-| `execute()` o `executemany()` con SQL construido con `+`, `%`, f-string o `.format` | HIGH | Usa parámetros de la consulta.                 |
+| `execute()` o `executemany()` con SQL construido con `+`, `%`, f-string o `.format` | HIGH | Usa parámetros de la consulta. No se marca si todo lo que se empalma es un número (`int()`, `len()`...) o sale de un helper de escape (`quote_ident`, `escape_string`...). MEDIUM si los valores van como parámetros y solo se empalman nombres, pero vuelve a HIGH si se empalma un valor dentro de un literal: entre comillas simples (`name = '{name}'`), o entre comillas dobles donde va un valor, tras una comparación, `LIKE` o en `VALUES (...)`/`IN (...)` (en otro sitio, como `FROM "{table}"`, entrecomillan un nombre). `\'` escapa la comilla solo dentro de una palabra (`it\'s`); `'C:\'` termina en su comilla. |
 | `requests` o `httpx` con `verify=False`                                    | HIGH      | TLS sin verificar.                                  |
 | Secreto escrito en el código: asignación, anotación, clave de diccionario o argumento con nombre (`password=`, `api_key=`, `token`...) | HIGH | No se aplica en archivos de test. Ignora valores de menos de 8 caracteres, vacíos, `<...>`, `$VAR`, `{...}` y rellenos como `changeme`, `your-...`, `example`, `dummy`, `xxxx`. |
 | `random.*` para generar material sensible (variables con `password`, `token`, `secret`, `nonce`, `salt`, `otp`...) | HIGH | Usa el módulo `secrets`. |
 | `except:` sin tipo                                                         | HIGH      | Captura también `SystemExit` y `KeyboardInterrupt`. |
 | `except Exception: pass` (o `...`)                                         | MEDIUM    | Calibrado: fiabilidad, no seguridad.                |
-| `except Exception:` que descarta el error                                  | MEDIUM    | No se marca si relanza (`raise`) o registra la traza (`logger.exception`, `exc_info=True`). |
-| `except Exception as e:` que usa `e` (lo informa o lo guarda)              | LOW       | Habitual en una frontera: CLI, SDK, hilo.           |
+| `except Exception:` que solo devuelve `None` o un valor vacío (`{}`, `[]`, `""`, `dict()`...) | MEDIUM | Quien llama no distingue el fallo de un resultado vacío de verdad. Mismo tema que la regla SOLID, así que se informa una vez. |
+| `except Exception:` que descarta el error                                  | MEDIUM    | No se marca si relanza (`raise`) o registra la traza (`logger.exception`, `exc_info=True`), ni en archivos de test. |
+| `except Exception as e:` que usa `e` (lo informa o lo guarda)              | LOW       | Habitual en una frontera: CLI, SDK, hilo. No se marca en archivos de test. |
 | `hashlib.md5()` o `hashlib.sha1()` sin `usedforsecurity=False`             | MEDIUM    | Si no protege nada (caché, checksums), pásale `usedforsecurity=False`. |
 | `requests` o `httpx` sin `timeout`                                         | MEDIUM    | Riesgo de bloqueo indefinido.                       |
 | `urllib.request.urlopen` sin `timeout`                                     | MEDIUM    | Se resuelve el import: un `urlopen` de otra biblioteca no cuenta. |
@@ -1684,7 +1691,9 @@ archivos, también en tests):
 **Patrones genéricos**: una clave con nombre de credencial (`api_key`, `secret`, `password`,
 `passwd`, `passphrase`, `token`, `auth_token`, `credential`, `access_key`, `client_secret`,
 `private_key` y variantes) asignada a un valor entre comillas, en sintaxis de Python, JSON,
-YAML o similar. Para evitar falsos positivos, los genéricos:
+YAML o similar. En los archivos `.env` (`.env`, `.env.*`, `*.env` y el `.envrc` de direnv)
+también cuenta un valor sin comillas: `API_KEY=...`, `export DB_PASSWORD=...`, hasta un espacio
+o un comentario `#`. Para evitar falsos positivos, los genéricos:
 
 - No se aplican en archivos de test.
 - Ignoran los valores de menos de 8 caracteres, vacíos, `<...>`, `{{...}}`, `%s`, `$VAR` o
@@ -1693,6 +1702,15 @@ YAML o similar. Para evitar falsos positivos, los genéricos:
   `none`, `null`, `true`, `false`, `test` o `demo`.
 - Ignoran las claves que nombran un campo (`password_field`, `token_name`, `secret_label`...)
   y las que tienen el mismo valor que su nombre.
+- Ignoran las descripciones: varias palabras que se leen como texto, con paréntesis, signos de
+  puntuación dentro del texto, una frase o etiqueta que empieza por mayúscula
+  (`Long-lived token.`) o cinco palabras o más. Unas pocas palabras sueltas siguen siendo un
+  secreto débil (`super secret key`, `open sesame!`), y una clave con nombre de contraseña nunca
+  se descarta, porque una frase de paso lleva espacios.
+- Ignoran una URL o una ruta que solo dice dónde está un secreto
+  (`TOKEN_URL=https://auth.acme.io/token`, `SECRET_KEY_FILE=/run/secrets/key`), salvo que lo
+  lleve dentro: usuario y contraseña antes de `@`, una query (`?token=...`) o un tramo de la
+  ruta con pinta de clave, como en las URL de webhooks.
 
 En todos los casos se saltan las líneas de comentario (`#`, `//`, `-- `, `;`, `/*`, `* `) y se
 informa de un solo hallazgo por línea, el del patrón más específico.
@@ -1703,12 +1721,22 @@ Regla: `DOCKERFILE`.
 
 | Condición                                              | Severidad | Línea |
 |--------------------------------------------------------|-----------|-------|
-| No hay ninguna instrucción `USER` con un usuario distinto de root | HIGH | 0 |
+| La etapa final no tiene ningún `USER` con un usuario distinto de root | HIGH | 0 |
 | `USER root` o `USER 0`                                 | HIGH      | sí    |
 | `USER` sin usuario                                     | HIGH      | sí    |
 | `FROM` sin imagen                                      | HIGH      | sí    |
-| `sudo` o `chmod 777`                                   | HIGH      | sí    |
+| `sudo`, o `chmod 777` (también `-R 777` y `0777`)      | HIGH      | sí    |
 | `FROM` con `:latest` o sin etiqueta de versión         | MEDIUM    | sí    |
+
+Las instrucciones se leen en mayúsculas o minúsculas (`from`, `User`), y una línea que continúa
+la anterior (`\` al final) forma parte de esa instrucción. El contenedor ejecuta la última etapa:
+un `USER` en una etapa de build no la hace no-root, mientras que `FROM <etapa anterior>` conserva
+el `USER` de esa etapa. `FROM scratch`, `FROM <etapa anterior>` y las imágenes fijadas por digest
+(`@sha256:...`) no necesitan etiqueta, y `--platform=...` se ignora. En `localhost:5000/app` el
+`:5000` es el puerto del registro, no una etiqueta, así que la imagen se marca como no fijada.
+Un `FROM` que usa un argumento de build (`FROM $BASE`, `FROM python:${PY}`) se juzga con los
+valores por defecto de las líneas `ARG` anteriores al primer `FROM`, las únicas que Docker aplica
+a `FROM`; si alguno no tiene valor por defecto, llega con `--build-arg` y la imagen no se juzga.
 
 ### systemd
 
@@ -1721,11 +1749,15 @@ Regla: `SYSTEMD`. Se ignoran las líneas comentadas: una directiva comentada no 
 | `ProtectHome`      | `true`, `read-only` o `tmpfs` | MEDIUM                     |
 | `PrivateTmp`       | `true` o `disconnected` | LOW                              |
 
-`true` vale en cualquiera de las formas que acepta systemd: `true`, `yes`, `on` o `1`.
+`true` vale en cualquiera de las formas que acepta systemd, en mayúsculas o minúsculas:
+`true`, `yes`, `y`, `t`, `on` o `1`. Los demás valores (`strict`, `full`, `read-only`, `tmpfs`,
+`disconnected`) solo cuentan en minúsculas, porque systemd rechaza `ProtectHome=Read-Only`.
 `ProtectHome=read-only` y `tmpfs` son ajustes deliberados (un servicio que vive en `/home` no
-puede usar `true`) y no se marcan. Se considera desactivada con `false`, `no`, `off`, `0` o
-vacía, y también con un valor que systemd no reconoce (por ejemplo `ture`), porque systemd lo
-ignora.
+puede usar `true`) y no se marcan. Se considera desactivada con `false`, `no`, `n`, `f`, `off`
+o `0`, y también cuando ninguna asignación tiene un valor que systemd reconozca (por ejemplo
+`ture`, o un valor vacío), porque systemd los ignora. Si una directiva se asigna varias veces,
+vale el último valor que systemd acepta, igual que en systemd: `NoNewPrivileges=yes` seguido de
+`NoNewPrivileges=ture` sigue activada.
 
 ### YAML y Kubernetes
 
@@ -1789,12 +1821,21 @@ hasta 80 caracteres.
 |---------------------|-------------------------------------------|------------|-----------|
 | `requirements*.txt` | Sin versión                               | `DEPS-PIP` | MEDIUM    |
 | `requirements*.txt` | Con `>=` o `~=`                           | `DEPS-PIP` | LOW       |
+| `pyproject.toml`    | Sin versión mínima (`requests`, `requests<3`, el `"*"` de Poetry) | `DEPS-PIP` | LOW |
+| `pyproject.toml`    | TOML inválido                             | `DEPS-PIP` | ERROR     |
 | `package.json`      | Versión con `^`, `~` o `*`                | `DEPS-NPM` | MEDIUM    |
 | `package.json`      | JSON inválido                             | `DEPS-NPM` | ERROR     |
 
 Un `>=` o `~=` no se marca si el `pyproject.toml` del mismo directorio declara esa dependencia:
 el requirements.txt copia el contrato del paquete, y una biblioteca no debe fijar versiones
 exactas. Para fijarlas en una aplicación, usa un archivo de bloqueo o `agentes fix`.
+
+Por lo mismo, en `pyproject.toml` (las dependencias y extras de `[project]`,
+`[dependency-groups]` y las dependencias y grupos de Poetry) un rango está bien, con o sin
+límite superior; lo que se marca es una dependencia sin versión mínima, que también cumplen
+versiones antiguas con vulnerabilidades conocidas. No se revisan las dependencias que vienen de
+una URL, un repositorio git o una ruta, el propio proyecto (un extra que instala otros extras)
+ni `python` en Poetry.
 
 Las vulnerabilidades conocidas son otra regla (`VULN-<id>`), descrita en [`vulns`](#vulns). Si
 un manifiesto no se puede leer al buscarlas, se informa como `VULN-READ-ERROR` con nivel
@@ -1814,7 +1855,7 @@ Regla: `SOLID-<principio>`.
 | `STATE-SAFETY`       | Uso de `global`                                                    | MEDIUM    |
 | `EXCEPTION-HYGIENE`  | `except:` sin tipo                                                 | HIGH      |
 | `EXCEPTION-HYGIENE`  | `except` que solo hace `pass` o `...`                              | HIGH (MEDIUM en el pipeline) |
-| `EXCEPTION-HYGIENE`  | Captura amplia que devuelve `None` en silencio                     | HIGH (MEDIUM en el pipeline) |
+| `EXCEPTION-HYGIENE`  | Captura amplia que devuelve `None` o un valor vacío (`{}`, `[]`, `""`...) en silencio | HIGH (MEDIUM en el pipeline) |
 | `EXCEPTION-HYGIENE`  | `raise NuevaExcepcion()` dentro de `except` sin `from exc`         | HIGH      |
 | `DATA-CONTRACT`      | `@dataclass` sin `slots=True`                                      | LOW       |
 
@@ -2104,17 +2145,17 @@ jobs:
       contents: read
       security-events: write        # necesario para subir SARIF
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - run: pip install "git+https://github.com/kahz12/Work-Agents.git"
+      - run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
       - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         if: always()
         with:
           sarif_file: reports/pipeline.sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: auditoria
@@ -2123,7 +2164,7 @@ jobs:
 
 - `if: always()` sube el informe aunque el paso anterior falle por los hallazgos.
 - Los hallazgos aparecen en la pestaña Security y como anotaciones en los pull requests.
-- Para instalar Bandit, usa `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git"`.
+- Para instalar Bandit, usa `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git@v3.2.3"`.
   Si generas la línea base con un motor, úsalo también en el CI (este repositorio usa
   `--no-bandit` en ambos casos), porque Bandit y el motor AST no producen exactamente los mismos
   hallazgos.
@@ -2134,7 +2175,7 @@ jobs:
 auditoria:
   image: python:3.12-slim
   script:
-    - pip install "git+https://github.com/kahz12/Work-Agents.git"
+    - pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
     - agentes pipeline . -o reports --baseline .agentes-baseline.json
   artifacts:
     when: always

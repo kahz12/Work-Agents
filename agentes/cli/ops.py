@@ -29,6 +29,8 @@ def cmd_health(args: argparse.Namespace) -> int:
         if not sep or not host or not port.isdigit():
             raise CliError(f"--tcp expects HOST:PORT and got {args.tcp!r}.", "Example: --tcp localhost:5432")
         tcp_host, tcp_port = host, int(port)
+    if args.http and not args.http.lower().startswith(("http://", "https://")):
+        raise CliError("The --http probe needs an http:// or https:// URL.")
 
     report = SystemHealthChecker.check_health(
         disk_path=args.disk, min_free_mb=args.min_free_mb, tcp_host=tcp_host, tcp_port=tcp_port,
@@ -123,6 +125,8 @@ def _read_password(args: argparse.Namespace, confirm: bool = False) -> str:
             raise CliError("The two passwords do not match.")
     if not value:
         raise CliError("The password is empty.")
+    if len(value.encode("utf-8")) > 1024:
+        raise CliError("The password exceeds the 1024-byte maximum length.")
     return value
 
 
