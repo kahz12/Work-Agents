@@ -224,6 +224,12 @@ def _inside_literals(segments: Sequence[Union[str, _Splice]]) -> List[Tuple[bool
     return found
 
 
+def _template_text(expr: ast.AST) -> Optional[str]:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value.replace("%%", "").replace("{{", "").replace("}}", "")
+    return None
+
+
 def _spliced_values(node: ast.AST) -> Optional[List[Tuple[bool, Optional[ast.AST]]]]:
     """
     The values spliced into a SQL string built by hand, each with whether it lands inside a
@@ -250,20 +256,25 @@ def _spliced_values(node: ast.AST) -> Optional[List[Tuple[bool, Optional[ast.AST
             else:
                 pieces.append(current)
         for piece in pieces:
-            is_text = isinstance(piece, ast.Constant) and isinstance(piece.value, str)
-            segments.append(piece.value if is_text else _Splice(piece))
+            if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
+                segments.append(piece.value)
+            else:
+                segments.append(_Splice(piece))
         return _inside_literals(segments)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-        template, find_fields = node.left, _percent_fields
+        text = _template_text(node.left)
+        if text is None:
+            return None
+        fields = _percent_fields(node, text)
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        template, find_fields = node.func.value, _format_fields
+        text = _template_text(node.func.value)
+        if text is None:
+            return None
+        fields = _format_fields(node, text)
     else:
         return None
-    if not (isinstance(template, ast.Constant) and isinstance(template.value, str)):
-        return None
-    text = template.value.replace("%%", "").replace("{{", "").replace("}}", "")
     last = 0
-    for start, end, value in find_fields(node, text):
+    for start, end, value in fields:
         segments += [text[last:start], _Splice(value)]
         last = end
     segments.append(text[last:])

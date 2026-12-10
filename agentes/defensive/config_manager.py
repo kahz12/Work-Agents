@@ -253,9 +253,9 @@ class ConfigManager:
                     continue
                 return desc, ConfigManager._redact_line(line, match, is_generic)
         if is_env_file and not (is_comment or is_test_file):
-            match = ConfigManager._ENV_ASSIGNMENT_RE.match(line)
-            if match and not ConfigManager._is_cleared_generic(line, match, is_python_code=False):
-                return "Possible embedded secret", ConfigManager._redact_line(line, match, True)
+            env_match = ConfigManager._ENV_ASSIGNMENT_RE.match(line)
+            if env_match and not ConfigManager._is_cleared_generic(line, env_match, is_python_code=False):
+                return "Possible embedded secret", ConfigManager._redact_line(line, env_match, True)
         return None
 
     @staticmethod
