@@ -177,10 +177,12 @@ def cmd_secrets(args: argparse.Namespace) -> int:
     findings: List[Finding] = []
     for fp in files:
         findings.extend(audits.scan_secrets(fp))
+    findings = audits.mark_local_secrets(findings)
     if os.path.isdir(target):
         findings.extend(scan_escaped_symlinks(target))
     findings, silenced = drop_inline(findings)
-    code = 1 if findings else 0
+    local_count = sum(1 for f in findings if not audits.is_failing_secret(f))
+    code = 1 if len(findings) > local_count else 0
 
     if args.json:
         emit_json({"target": target, "files_scanned": len(files), "findings": dicts(findings),
@@ -194,6 +196,9 @@ def cmd_secrets(args: argparse.Namespace) -> int:
     if findings:
         ui.out()
         ui.hint("Values are shown masked. If a secret was ever published, rotate it as well as deleting it.")
+    if local_count:
+        ui.hint(f"{local_count} are in local files that git ignores and has never committed: they are listed "
+                "as LOW and do not fail the scan.")
     return code
 
 
@@ -280,7 +285,7 @@ def _vuln_rows(findings: List[Finding]) -> None:
 
 def cmd_vulns(args: argparse.Namespace) -> int:
     """Query OSV for known vulnerabilities in declared or installed dependencies."""
-    from ..common.orchestrator import _iter_dependency_manifests
+    from ..common.orchestrator import _has_lock_file, _iter_dependency_manifests
     from ..quality import vulnerabilities
     from ..quality.package_index import is_offline
 
@@ -332,6 +337,9 @@ def cmd_vulns(args: argparse.Namespace) -> int:
     if result.unpinned and not environments:
         ui.warn(f"{result.unpinned} dependencies without an exact version cannot be checked. "
                 "Pin them with 'agentes fix' or use a lock file.")
+    elif result.unpinned and not _has_lock_file(root, manifests):
+        ui.hint(f"{result.unpinned} dependencies are declared with ranges and there is no lock file: the installed "
+                "versions were checked, but a fresh install (a container build, another machine) may get others.")
     show_findings(vuln_findings, args.limit, empty="No known vulnerabilities.")
     show_inline_note(silenced)
     if result.blocked_fixes:

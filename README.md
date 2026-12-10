@@ -19,13 +19,15 @@ Code Scanning displays natively.
   reported by several engines on the same line are merged into one.
 - **Secrets** in code and configuration: AWS, GitHub, Slack, Stripe, Google, OpenAI, Anthropic
   and other provider keys, PEM private keys, JWTs and credentials embedded in URLs. Values are
-  always shown masked.
+  always shown masked. A secret in a local file that git ignores and has never committed is
+  reported without failing the audit.
 - **Known vulnerabilities** in dependencies, looked up in [OSV](https://osv.dev), including the
   packages installed in the project's virtual environment.
 - **Infrastructure**: Dockerfiles, systemd units, Kubernetes manifests, `.env` files, logs and
   HTTP security headers.
 - **Maintainability**: cyclomatic and cognitive complexity, SOLID heuristics and performance
-  anti-patterns.
+  anti-patterns. Style and best-practice suggestions are listed apart, so they are not mistaken
+  for bugs.
 - **Generators**: Docker Compose, Helm, Kubernetes, Dockerfile, systemd, Nginx, Caddy, GitHub
   Actions, GitLab CI, OpenAPI, Swagger UI, Markdown manuals, Mermaid diagrams and test suites.
 - **Continuous integration**: predictable exit codes, JSON output and a baseline so CI fails

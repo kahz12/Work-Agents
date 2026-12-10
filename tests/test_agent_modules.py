@@ -300,6 +300,58 @@ def test_a_stage_built_from_another_keeps_its_user(tmp_path):
     )) == []
 
 
+@pytest.mark.parametrize("command", [
+    # setpriv keeps only the capabilities the process needs, which a USER instruction cannot do.
+    'ENTRYPOINT ["setpriv", "--reuid=1000", "--regid=1000", "--init-groups", "--"]\nCMD ["app"]',
+    'ENTRYPOINT ["setpriv", "--reuid", "app", "--regid", "app", "--", "app"]',
+    'ENTRYPOINT ["gosu", "app", "python3", "main.py"]',
+    'ENTRYPOINT ["/usr/local/bin/su-exec", "1000:1000", "app"]',
+    'CMD runuser -u app -- python3 main.py',
+    'CMD exec chpst -u app python3 main.py',
+    'CMD ["s6-setuidgid", "app", "app"]',
+    # An init wrapper first, then CMD appended to an exec-form ENTRYPOINT.
+    'ENTRYPOINT ["tini", "-g", "--"]\nCMD ["gosu", "app", "app"]',
+    'ENTRYPOINT ["dumb-init", "--", "gosu", "app"]\nCMD ["app"]',
+    # Continued over several lines, with a comment and a blank line in between.
+    'ENTRYPOINT ["setpriv", \\\n  # drop to the service user\n\n  "--reuid=1000", "--"]',
+])
+def test_dropping_privileges_in_the_entrypoint_counts_as_a_user(tmp_path, command):
+    assert _dockerfile(tmp_path, f"FROM python:3.12-slim\n{command}\n") == []
+
+
+@pytest.mark.parametrize("command", [
+    'ENTRYPOINT ["gosu", "root", "app"]',
+    'ENTRYPOINT ["setpriv", "--regid=1000", "--", "app"]',
+    'ENTRYPOINT ["setpriv", "--reuid=0", "--", "app"]',
+    # A variable cannot be judged here: its value comes from the build or the runtime.
+    'ENTRYPOINT ["gosu", "$APP_USER", "app"]',
+    'ENTRYPOINT ["python3", "-m", "gosu"]',
+    # A shell-form ENTRYPOINT ignores CMD, so the gosu in CMD never runs.
+    'ENTRYPOINT run.sh\nCMD ["gosu", "app", "app"]',
+    'ENTRYPOINT ["gosu", "app", "app"',
+])
+def test_entrypoints_that_keep_root_are_still_reported(tmp_path, command):
+    findings = _dockerfile(tmp_path, f"FROM python:3.12-slim\n{command}\n")
+    assert [(line, level) for line, level, _ in findings] == [(0, "HIGH")]
+
+
+def test_a_stage_built_from_another_keeps_its_entrypoint(tmp_path):
+    assert _dockerfile(tmp_path, (
+        "FROM python:3.12 AS base\n"
+        'ENTRYPOINT ["gosu", "app"]\n'
+        "FROM base\n"
+        'CMD ["app"]\n'
+    )) == []
+    # An ENTRYPOINT in a build stage does not reach a final stage started from another image.
+    findings = _dockerfile(tmp_path, (
+        "FROM python:3.12 AS build\n"
+        'ENTRYPOINT ["gosu", "app"]\n'
+        "FROM python:3.12-slim\n"
+        'CMD ["app"]\n'
+    ))
+    assert [(line, level) for line, level, _ in findings] == [(0, "HIGH")]
+
+
 def test_instructions_are_read_in_any_case_and_with_tabs(tmp_path):
     findings = _dockerfile(tmp_path, "from python:3.12\nuser\troot\n")
     assert [(line, level) for line, level, _ in findings] == [(2, "HIGH"), (0, "HIGH")]

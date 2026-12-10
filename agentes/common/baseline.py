@@ -88,13 +88,17 @@ class Baseline:
 def write_baseline(path: str, findings: Iterable[Mapping[str, Any]], root: str, *, version: str = "") -> Tuple[int, int]:
     """
     Record as accepted the findings that would fail the pipeline (high, critical, errors and
-    secrets). Medium and low findings never fail it, so they are not stored.
+    secrets). Medium and low findings never fail it, so they are not stored, and neither are
+    secrets in local files git ignores: they do not fail it either, and the baseline, which is
+    meant to be committed, would copy fragments of them into the repository.
     Returns (stored, skipped).
     """
+    from .audits import LOCAL_FILE_RULE
+
     entries, skipped = [], 0
     for item in findings:
         f = as_finding(item)
-        if f.blocking or f.rule_id.startswith("SECRET"):
+        if f.blocking or (f.rule_id.startswith("SECRET") and f.rule_id != LOCAL_FILE_RULE):
             entries.append({
                 "fingerprint": fingerprint(item, root),
                 "rule_id": f.rule_id,

@@ -8,9 +8,11 @@ baseline fingerprint, so it should stay stable. On top of that, this module prov
   own line. They are its `rule_id` and that id's prefixes (SAST, SOLID), its specific rule
   (shell, docstring...) and the `ruleId` used in the SARIF report (SAST-SHELL), which is what
   GitHub Code Scanning displays;
-- **category**: `security` for a security risk and `quality` for a code-quality issue
-  (reliability, maintainability or performance). It keeps a security warning from getting
-  lost among missing docstrings.
+- **category**: `security` for a security risk, `quality` for a code-quality issue that can
+  cause failures (reliability, performance) and `style` for a style or best-practice suggestion
+  (docstrings, SOLID design, nesting, function size) about code that can be perfectly correct.
+  It keeps a security warning from getting lost among missing docstrings, and tells apart what
+  needs changing from what is a matter of taste.
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ _MESSAGE_RULES = [
     ("shell", re.compile(r"Unsafe command execution with 'os\.", re.I)),
     ("global-state", re.compile(r"global mutable state", re.I)),
     ("too-many-branches", re.compile(r"\[OCP\].*branches", re.I)),
+    ("broad-except-reported", re.compile(r"'except Exception:' that reports the error", re.I)),
     ("syntax-error", re.compile(r"^Syntax error|^Error during analysis", re.I)),
 ]
 
@@ -47,16 +50,31 @@ RULE_NAMES: FrozenSet[str] = frozenset(
 
 SECURITY = "security"
 QUALITY = "quality"
-CATEGORY_LABELS: Dict[str, str] = {SECURITY: "Security", QUALITY: "Code quality"}
+STYLE = "style"
+CATEGORIES = (SECURITY, QUALITY, STYLE)
+CATEGORY_LABELS: Dict[str, str] = {SECURITY: "Security", QUALITY: "Code quality", STYLE: "Style and best practices"}
+# Shown next to every list of style findings, in the console and in the HTML report.
+STYLE_NOTE = ("These are style and best-practice suggestions: they do not point to a bug and do not fail "
+              "the audit. Apply them where they make the code clearer.")
 
-# Static-analysis rules that are about code quality rather than security.
+# Static-analysis rules about style or design rather than about failures. A broad catch that
+# reports the error hides nothing: narrowing it is advice, unlike one that swallows the error.
+_STYLE_RULES = frozenset({"docstring", "too-many-args", "too-many-branches", "broad-except-reported"})
+# Static-analysis rules about code that can fail or misbehave, but is not a security risk.
 _QUALITY_RULES = frozenset({
-    "docstring", "too-many-args", "mutable-default", "open-without-with", "broad-except", "bare-except",
-    "exception-swallow", "blocking-async", "global-state", "too-many-branches", "syntax-error",
+    "mutable-default", "open-without-with", "broad-except", "bare-except",
+    "exception-swallow", "blocking-async", "global-state", "syntax-error",
 })
+# rule_id values (or prefixes) of design heuristics: a class with many methods, deep nesting or a
+# collaborator built in __init__ can be perfectly correct code.
+_STYLE_RULE_IDS = ("SOLID-SRP", "SOLID-OCP", "SOLID-DIP", "SOLID-GUARD", "SOLID-DATA-CONTRACT")
 # rule_id values (or prefixes) emitted by the quality-oriented agents. Everything else (secrets,
 # infrastructure, dependencies, vulnerabilities, HTTP headers, logs) counts as security.
 _QUALITY_RULE_IDS = ("SOLID", "PERF", "METRICS", "TEST-QUALITY", "TESTABILITY", "YAML")
+
+
+def _has_prefix(rule_id: str, prefixes: Iterable[str]) -> bool:
+    return any(rule_id == prefix or rule_id.startswith(prefix + "-") for prefix in prefixes)
 
 
 def _prefixes(rule_id: str) -> Set[str]:
@@ -78,14 +96,19 @@ def rule_names(item: FindingLike) -> Set[str]:
 
 
 def category(item: FindingLike) -> str:
-    """`security` or `quality`. Anything not recognised as quality counts as security."""
+    """`security`, `quality` or `style`. Anything not recognised as quality or style counts as security."""
     finding = as_finding(item)
     rule_id = finding.rule_id.upper()
-    if any(rule_id == prefix or rule_id.startswith(prefix + "-") for prefix in _QUALITY_RULE_IDS):
+    if _has_prefix(rule_id, _STYLE_RULE_IDS):
+        return STYLE
+    if _has_prefix(rule_id, _QUALITY_RULE_IDS):
         return QUALITY
     if finding.message.startswith("[bandit]") and not topic(finding):
         return SECURITY
     names = {topic(finding)} | {rule for rule, pattern in _MESSAGE_RULES if pattern.search(finding.message)}
+    # Style first: a reported broad catch also carries the broad-except topic of its riskier siblings.
+    if names & _STYLE_RULES:
+        return STYLE
     return QUALITY if names & _QUALITY_RULES else SECURITY
 
 
@@ -97,7 +120,7 @@ def annotate(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def count_by_category(items: Iterable[FindingLike]) -> Dict[str, int]:
-    counts = {SECURITY: 0, QUALITY: 0}
+    counts = dict.fromkeys(CATEGORIES, 0)
     for item in items:
         counts[category(item)] += 1
     return counts

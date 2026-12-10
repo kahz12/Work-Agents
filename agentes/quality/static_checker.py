@@ -11,14 +11,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 from ..common.handlers import silent_return
 from ..common.imports import ImportMap, attr_chain
 from ..common.secret_values import looks_like_prose, names_a_location
-
-
-def _is_test_file(filepath: str) -> bool:
-    """Recognise test files by their base name only; parent directories do not count."""
-    name = os.path.basename(filepath.replace("\\", "/")).lower()
-    return name == "conftest.py" or (
-        name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
-    )
+from ..common.sources import is_test_file
 
 
 def _has_keyword(call: ast.Call, name: str) -> bool:
@@ -392,7 +385,7 @@ class AnalysisState:
 
     def __init__(self, filename: str) -> None:
         self.filename = filename
-        self.is_test = _is_test_file(filename)
+        self.is_test = is_test_file(filename)
         self.issues: List[Issue] = []
         # Empty until enter() visits the module. It is traversal data, not an injected collaborator.
         self.imports = ImportMap("")  # agentes: ignore[SOLID-DIP]
@@ -976,10 +969,123 @@ class CodeQualityChecker(ast.NodeVisitor):
 
 # In tests, assert (B101) and sample passwords (B105 to B107) are expected, and the AST engine
 # does not flag them in test files either. So are fixtures that only look risky out of context:
-# fixed paths under /tmp as test data (B108), urlopen() against a local test server (B310) and
-# binding to 0.0.0.0 in a container test (B104). None of it ships, and Bandit's own advice is to
-# exclude tests from these checks.
-_BANDIT_SKIPPED_IN_TESTS = frozenset({"B101", "B104", "B105", "B106", "B107", "B108", "B310"})
+# fixed paths under /tmp as test data (B108), urlopen() against a local test server (B310),
+# binding to 0.0.0.0 in a container test (B104) and running tools such as git or ffmpeg to set
+# up a scenario (B603, B606, B607). None of it ships, and Bandit's own advice is to exclude tests
+# from these checks.
+_BANDIT_SKIPPED_IN_TESTS = frozenset({"B101", "B104", "B105", "B106", "B107", "B108", "B310",
+                                      "B603", "B606", "B607"})
+# Importing pickle, subprocess or an XML parser is not a risk by itself, and Bandit already
+# checks every use of them (B301, B602 to B607, B313 to B319): the import warning only repeats,
+# once per file, what those report at the line that matters.
+_BANDIT_IMPORT_ONLY = frozenset({"B403", "B404", "B405", "B406", "B407", "B408", "B409"})
+# Starting a process without a shell (B603 for subprocess, B606 for os.exec* and os.spawn*) is
+# worth a look when the program to run comes from data; when it is fixed in the code there is
+# nothing to check.
+_BANDIT_PROCESS_WITHOUT_SHELL = frozenset({"B603", "B606"})
+_BANDIT_HARDCODED_PASSWORD = frozenset({"B105", "B106", "B107"})
+
+_SUBPROCESS_FUNCS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+_OS_EXEC_FUNCS = frozenset({"execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe"})
+_OS_SPAWN_FUNCS = frozenset({"spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"})
+_PATH_WRAPPERS = frozenset({"str", "os.fspath", "Path", "pathlib.Path"})
+
+
+def _is_fixed_program(node: Optional[ast.AST]) -> bool:
+    """A program named in the code: a string literal or sys.executable, maybe wrapped in str() or Path()."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.Call) and attr_chain(node.func) in _PATH_WRAPPERS and len(node.args) == 1:
+        return _is_fixed_program(node.args[0])
+    return attr_chain(node) == "sys.executable" if node is not None else False
+
+
+def _program_of(call: ast.Call) -> Tuple[bool, Optional[ast.AST]]:
+    """(is a process call, expression naming the program it runs) for subprocess, os.exec* and os.spawn*."""
+    chain = attr_chain(call.func)
+    owner, _, name = chain.rpartition(".")
+    if name in _SUBPROCESS_FUNCS and (not owner or owner.endswith("subprocess")):
+        target = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
+        if isinstance(target, (ast.List, ast.Tuple)):
+            first = target.elts[0] if target.elts else None
+            return True, None if isinstance(first, ast.Starred) else first
+        return True, target
+    if owner in ("", "os") and name in _OS_EXEC_FUNCS:
+        return True, call.args[0] if call.args else None
+    if owner in ("", "os") and name in _OS_SPAWN_FUNCS:
+        return True, call.args[1] if len(call.args) > 1 else None
+    return False, None
+
+
+def _fixed_program_lines(tree: ast.AST) -> Set[int]:
+    """Lines whose process calls all run a program fixed in the code; Bandit reports a call on its first line."""
+    verdicts: Dict[int, bool] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            is_process, program = _program_of(node)
+            if is_process:
+                verdicts[node.lineno] = verdicts.get(node.lineno, True) and _is_fixed_program(program)
+    return {line for line, fixed in verdicts.items() if fixed}
+
+
+_BANDIT_PASSWORD_RE = re.compile(r"^Possible hardcoded password: '(.*)'$", re.DOTALL)
+
+
+def _describes_rather_than_holds(issue_text: str, source_line: str) -> bool:
+    """
+    True when Bandit's "hardcoded password" is a description next to a credential-like name, as
+    in '"HASS_TOKEN": "Home Assistant (smart home)"'. The name is read from the source line, so
+    a password-like name keeps the finding, as the secret scan does: a passphrase has spaces.
+    """
+    found = _BANDIT_PASSWORD_RE.match(issue_text)
+    if not found:
+        return False
+    value = found.group(1)
+    named = re.search(r"""([A-Za-z_][\w-]*)["']?\s*[:=]\s*[rRbBuU]{0,2}["']""" + re.escape(value) + "[\"']",
+                      source_line)
+    return named is not None and looks_like_prose(value, named.group(1))
+
+
+class _SourceCache:
+    """Lines and fixed-program lines of the files a Bandit report mentions, read once each."""
+
+    def __init__(self) -> None:
+        self._lines: Dict[str, List[str]] = {}
+        self._fixed: Dict[str, Set[int]] = {}
+
+    def lines(self, path: str) -> List[str]:
+        if path not in self._lines:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    self._lines[path] = fh.read().splitlines()
+            except (OSError, UnicodeDecodeError):
+                self._lines[path] = []
+        return self._lines[path]
+
+    def line(self, path: str, number: int) -> str:
+        lines = self.lines(path)
+        return lines[number - 1] if 0 < number <= len(lines) else ""
+
+    def fixed_program_lines(self, path: str) -> Set[int]:
+        if path not in self._fixed:
+            try:
+                self._fixed[path] = _fixed_program_lines(ast.parse("\n".join(self.lines(path)), filename=path))
+            except (SyntaxError, ValueError, RecursionError):
+                self._fixed[path] = set()
+        return self._fixed[path]
+
+
+def _keeps_bandit_item(item: Dict[str, Any], path: str, sources: _SourceCache) -> bool:
+    """Whether a Bandit result says something the rest of the analysis does not; see the sets above."""
+    test_id = item.get("test_id")
+    if test_id in _BANDIT_IMPORT_ONLY or (is_test_file(path) and test_id in _BANDIT_SKIPPED_IN_TESTS):
+        return False
+    line = int(item.get("line_number") or 0)
+    if test_id in _BANDIT_PROCESS_WITHOUT_SHELL:
+        return line not in sources.fixed_program_lines(path)
+    if test_id in _BANDIT_HARDCODED_PASSWORD:
+        return not _describes_rather_than_holds(str(item.get("issue_text") or ""), sources.line(path, line))
+    return True
 
 
 def _run_bandit(command: List[str], chunk: List[str]) -> Optional[Dict[str, Any]]:
@@ -1012,10 +1118,11 @@ def _bandit_issues_by_file(data: Dict[str, Any], chunk: List[str]) -> Dict[str, 
     """
     real_to_orig = {os.path.realpath(fp): fp for fp in chunk}
     grouped: Dict[str, List[Issue]] = {fp: [] for fp in chunk}
+    sources = _SourceCache()
     for item in data.get("results", []):
         fname = item.get("filename")
         orig_fp = real_to_orig.get(os.path.realpath(fname)) if fname else None
-        if orig_fp is None or (_is_test_file(orig_fp) and item.get("test_id") in _BANDIT_SKIPPED_IN_TESTS):
+        if orig_fp is None or not _keeps_bandit_item(item, orig_fp, sources):
             continue
         grouped[orig_fp].append(StaticCodeAnalyzer._bandit_item_to_issue(item))
     return grouped

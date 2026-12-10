@@ -12,6 +12,7 @@ from ..common.secret_values import (
     looks_like_prose,
     names_a_location,
 )
+from ..common.sources import is_test_file as is_test_path
 
 
 class ConfigManager:
@@ -207,14 +208,6 @@ class ConfigManager:
         """'.env', '.env.production', 'prod.env' or direnv's '.envrc', by base name."""
         name = filepath.replace("\\", "/").rsplit("/", 1)[-1].lower()
         return name in (".env", ".envrc") or name.startswith(".env.") or name.endswith(".env")
-
-    @staticmethod
-    def _is_test_file(filepath: str) -> bool:
-        """Recognise test files by their base name only; parent directories do not count."""
-        name = filepath.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        return name == "conftest.py" or (
-            name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
-        )
 
     @staticmethod
     def _match_secret_line(line: str, *, is_test_file: bool, is_python_code: bool = False,
@@ -424,7 +417,7 @@ class ConfigManager:
         that could not be read.
         """
         findings: List[Tuple[int, str, str]] = []
-        is_test_file = ConfigManager._is_test_file(filepath)
+        is_test_file = is_test_path(filepath)
         is_env_file = ConfigManager._is_env_file(filepath)
         is_python = filepath.lower().endswith(".py")
         try:

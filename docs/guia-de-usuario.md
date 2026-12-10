@@ -205,27 +205,46 @@ Todo lo que detecta un auditor es un **hallazgo** con estos campos:
 | `level`   | Severidad, ver la tabla siguiente.                                                   |
 | `message` | Descripción y recomendación, en inglés.                                              |
 | `rule_id` | Identificador de la regla, ver el [catálogo de reglas](#catálogo-de-reglas).         |
-| `category` | `security` (riesgo de seguridad) o `quality` (fiabilidad, mantenibilidad o rendimiento). Solo en la salida JSON de los comandos y en `pipeline.json`. |
+| `category` | `security` (riesgo de seguridad), `quality` (código que puede fallar o comportarse mal: fiabilidad, rendimiento) o `style` (sugerencia de estilo o buenas prácticas). Solo en la salida JSON de los comandos y en `pipeline.json`. |
 
-### Seguridad y calidad del código
+### Seguridad, calidad del código y estilo
 
-La consola separa los hallazgos en dos secciones, **Security** (seguridad) y **Code quality** (calidad del código), para
-que un riesgo de seguridad no quede escondido entre docstrings que faltan. Si un análisis que
-busca problemas de seguridad (`pipeline`, `analyze`) no encuentra ninguno, lo dice:
+La consola separa los hallazgos en tres secciones, **Security** (seguridad), **Code quality**
+(calidad del código) y **Style and best practices** (estilo y buenas prácticas), para que un
+riesgo de seguridad no quede escondido entre docstrings que faltan y para distinguir lo que
+merece un arreglo de lo que es cuestión de gusto. Si un análisis que busca problemas de
+seguridad (`pipeline`, `analyze`) no encuentra ninguno, lo dice. La sección de estilo empieza con
+un aviso de que sus hallazgos son sugerencias:
 
 ```text
 [OK] No security findings.
 
-Code quality (87): 68 medium, 19 low
+Code quality (3): 3 medium
+  ...
+
+Style and best practices (21): 12 medium, 9 low
+  These are style and best-practice suggestions: they do not point to a bug and do not fail the
+  audit. Apply them where they make the code clearer.
+  ...
 ```
 
-Son de calidad las métricas y los principios SOLID, el rendimiento, la calidad de los tests,
-los errores de sintaxis de Python o YAML y estas reglas del análisis estático: docstrings,
-demasiados argumentos, argumentos por defecto mutables, `open()` fuera de un `with`, las
-capturas de excepciones (`except:`, `except Exception`, silenciar con `pass`), las llamadas
-bloqueantes en `async def`, el estado global y el exceso de ramas. Todo lo demás (secretos,
-infraestructura, dependencias, vulnerabilidades, cabeceras, logs y el resto del análisis
-estático) es de seguridad. La categoría no cambia la severidad ni el código de salida.
+- Son de **estilo y buenas prácticas** los docstrings, el exceso de argumentos, el exceso de
+  ramas, un `except Exception as e:` que informa del error (no esconde nada; acotar el tipo es un
+  consejo) y las heurísticas de diseño `SOLID-SRP`, `SOLID-OCP`, `SOLID-DIP`, `SOLID-GUARD` y
+  `SOLID-DATA-CONTRACT`. Una clase con muchos métodos o una función muy anidada pueden ser
+  código perfectamente correcto.
+- Son de **calidad** los problemas que pueden hacer fallar el código o que se comporte mal: el
+  rendimiento, la calidad de los tests, los errores de sintaxis de Python o YAML, los errores de
+  métricas, los argumentos por defecto mutables, `open()` fuera de un `with`, las capturas de
+  excepciones que esconden o pierden el error (`except:`, un `except Exception` que lo descarta,
+  silenciar con `pass`, perder el `__cause__`), las llamadas bloqueantes en `async def` y el
+  estado global.
+- Todo lo demás (secretos, infraestructura, dependencias, vulnerabilidades, cabeceras, logs y el
+  resto del análisis estático) es de **seguridad**.
+
+La categoría no cambia la severidad ni el código de salida. El informe HTML muestra el mismo
+aviso encima de la tabla de hallazgos cuando hay hallazgos de estilo, y en SARIF sus reglas
+llevan la etiqueta `style` además de `maintainability`.
 
 ### Severidades
 
@@ -341,12 +360,16 @@ La salida del CLI está en inglés. Esta sección traduce todo lo que vas a ver.
 | `Dependency vulnerabilities`                             | Vulnerabilidades en dependencias                           |
 | `N SAST findings (M high/critical) in X of Y files`      | N hallazgos SAST (M altos o críticos) en X de Y archivos   |
 | `without Bandit (AST engine only; install the 'sast' extra)` | Bandit no está instalado (solo motor AST; instala el extra `sast`) |
-| `possible secrets/insecure settings` / `(+N config)`     | posibles secretos o configuración insegura; N archivos de configuración añadidos |
+| `possible secrets/insecure settings` / `+ N config files` | posibles secretos o configuración insegura; N archivos de configuración añadidos |
+| `N in local files ignored by git (not failing)`          | N en archivos locales que git ignora (no hacen fallar) |
+| `N declared with ranges and no lock file, so a fresh install may differ` | N declaradas con rangos y sin archivo de bloqueo: una instalación nueva puede obtener otras versiones |
 | `skipped: no web framework detected`                     | omitida: no se detectó ningún framework web                |
 | `skipped: offline mode · N manifests not checked`        | omitida: modo sin conexión, N manifiestos sin comprobar    |
 | `not checked`                                            | sin comprobar (no hay nada con versión exacta)             |
 | `Security (6): 4 high, 2 medium`                         | Seguridad (6): 4 altos, 2 medios                           |
 | `Code quality (N)`                                       | Calidad del código (N)                                     |
+| `Style and best practices (N)`                           | Estilo y buenas prácticas (N)                              |
+| `These are style and best-practice suggestions: ...`     | Son sugerencias de estilo y buenas prácticas: no indican un error ni hacen fallar la auditoría. Aplícalas donde aclaren el código. |
 | `Reports`                                                | Informes                                                   |
 | `No blocking findings.`                                  | Sin hallazgos bloqueantes.                                 |
 | `There are blocking findings (exit code 1).`             | Hay hallazgos bloqueantes (código de salida 1).            |
@@ -424,8 +447,8 @@ Audit of mi_proyecto
   Static analysis                  FAILED   2 SAST findings (2 high/critical) in 2 of 2 files ·
                                             without Bandit (AST engine only; install the 'sast'
                                             extra)
-  Secrets                          FAILED   1 possible secrets/insecure settings in 2 of 2 files (+1
-                                            config)
+  Secrets                          FAILED   1 possible secrets/insecure settings in 2 of 2 .py
+                                            files + 1 config files
   Metrics and SOLID                OK       avg_cyclomatic=1.0 avg_cognitive=0.0 · 2 files · 0 SOLID
                                             findings
   OpenAPI documentation            OK       flask: 1 routes in 2 files
@@ -555,12 +578,16 @@ el que aparece en el informe JSON.
 - Busca secretos en los `.py` analizados y en los archivos de configuración del árbol:
   `.env`, `.env.*` y las extensiones `.env`, `.yml`, `.yaml`, `.json`, `.toml`, `.ini`, `.cfg`,
   `.conf`, `.sh` y `.sql`. El resumen indica cuántos archivos de configuración se añadieron
-  (`(+1 config)`).
+  (`+ 1 config files`).
 - Excluye los propios informes (`pipeline.json`, `analyze.json`, `openapi.json`, `*.sarif`) y el
   archivo indicado en `--baseline` o `--write-baseline`.
 - Un archivo que no se puede leer cuenta como `ERROR` (regla `SECRET-SCAN-ERROR`): no se da
   por limpio.
-- Estado `FAILED` si hay al menos un secreto o un archivo ilegible, **también con `--no-fail`**.
+- Un secreto en un archivo que git ignora y nunca ha commiteado se informa como `LOW` con la
+  regla `SECRET-LOCAL` y no hace fallar la etapa (ver
+  [Secretos en archivos locales](#secretos-en-archivos-locales)).
+- Estado `FAILED` si hay al menos otro secreto o un archivo ilegible, **también con
+  `--no-fail`**.
 - Detalle de los patrones en [Secretos](#secretos).
 
 **3. Métricas y SOLID** (`refactor_metrics`)
@@ -604,6 +631,10 @@ el que aparece en el informe JSON.
 
 - Consulta en OSV las dependencias con versión exacta y los paquetes instalados en el entorno
   virtual del proyecto. Detalle en [`vulns`](#vulns).
+- Cuando se comprobaron los paquetes instalados pero alguna dependencia declarada usa rangos, el
+  resumen las cuenta, y avisa si no hay archivo de bloqueo (`poetry.lock`, `Pipfile.lock`,
+  `package-lock.json`, `uv.lock`, `pdm.lock` o `pylock.toml`): sin él, una instalación nueva
+  puede obtener versiones distintas de las comprobadas.
 - Estados posibles:
   - `OK`: no hay manifiestos ni entornos, o no hay vulnerabilidades bloqueantes.
   - `SKIPPED`: modo sin conexión, OSV no responde, o no hay nada comprobable (todas las
@@ -714,7 +745,9 @@ Security (1): 1 high
 Values are shown masked. If a secret was ever published, rotate it as well as deleting it.
 ```
 
-Devuelve `1` si encuentra al menos un secreto o un archivo ilegible.
+Devuelve `1` si encuentra al menos un secreto o un archivo ilegible. Los secretos en
+[archivos locales](#secretos-en-archivos-locales) se listan como `LOW` y no cambian el código de
+salida.
 
 Este comando no aplica línea base ni excluye ningún archivo del árbol: si el proyecto contiene
 una línea base con secretos aceptados, `secrets` puede marcarla (ver
@@ -1636,7 +1669,7 @@ Regla en los informes: `SAST-<LEVEL>` (por ejemplo `SAST-HIGH`).
 | `except Exception: pass` (o `...`)                                         | MEDIUM    | Calibrado: fiabilidad, no seguridad.                |
 | `except Exception:` que solo devuelve `None` o un valor vacío (`{}`, `[]`, `""`, `dict()`...) | MEDIUM | Quien llama no distingue el fallo de un resultado vacío de verdad. Mismo tema que la regla SOLID, así que se informa una vez. |
 | `except Exception:` que descarta el error                                  | MEDIUM    | No se marca si relanza (`raise`) o registra la traza (`logger.exception`, `exc_info=True`), ni en archivos de test. |
-| `except Exception as e:` que usa `e` (lo informa o lo guarda)              | LOW       | Habitual en una frontera: CLI, SDK, hilo. No se marca en archivos de test. |
+| `except Exception as e:` que usa `e` (lo informa o lo guarda)              | LOW       | Habitual en una frontera: CLI, SDK, hilo. Se lista en [Estilo y buenas prácticas](#seguridad-calidad-del-código-y-estilo), con la regla SARIF `SAST-BROAD-EXCEPT-REPORTED`. No se marca en archivos de test. |
 | `hashlib.md5()` o `hashlib.sha1()` sin `usedforsecurity=False`             | MEDIUM    | Si no protege nada (caché, checksums), pásale `usedforsecurity=False`. |
 | `requests` o `httpx` sin `timeout`                                         | MEDIUM    | Riesgo de bloqueo indefinido.                       |
 | `urllib.request.urlopen` sin `timeout`                                     | MEDIUM    | Se resuelve el import: un `urlopen` de otra biblioteca no cuenta. |
@@ -1654,7 +1687,22 @@ Se consideran archivos de test `test_*.py`, `*_test.py` y `conftest.py`.
 
 **Bandit.** Si está instalado, sus hallazgos se añaden con el prefijo `[bandit]` y su propia
 severidad. Consulta la [documentación de Bandit](https://bandit.readthedocs.io) para su lista
-de reglas.
+de reglas. Algunos de sus resultados se descartan porque repiten otra comprobación o no aplican:
+
+- Importar `pickle`, `subprocess` o un parser XML (B403 a B409): Bandit revisa cada uso (B301,
+  B602 a B607, B313 a B319), así que el aviso por importarlos solo los repite. Las
+  importaciones sin esa comprobación (telnet, FTP, pycrypto...) se siguen informando.
+- Lanzar un proceso sin shell (B603 para `subprocess`, B606 para `os.exec*` y `os.spawn*`)
+  cuando el programa está fijado en el código: un literal o `sys.executable`, también dentro de
+  `str()` o `Path()`. Si viene de una variable (`[app_name]`, `cmd`) el hallazgo se mantiene: es
+  ahí donde una entrada no confiable podría elegir qué se ejecuta.
+- Una "contraseña en el código" (B105 a B107) cuyo valor es una descripción junto a un nombre
+  de credencial, como `"HASS_TOKEN": "Home Assistant (hogar inteligente)"`, con la misma regla
+  que usa la [detección de secretos](#secretos). Un nombre de contraseña mantiene el hallazgo,
+  porque una frase de paso tiene espacios.
+- En archivos de test: `assert` (B101), contraseñas de ejemplo (B105 a B107), rutas en `/tmp`
+  (B108), `urlopen()` contra un servidor local (B310), escuchar en `0.0.0.0` (B104) y lanzar
+  herramientas para preparar un escenario (B603, B606, B607).
 
 **Fusión y calibración.** Bandit, el motor AST y el auditor SOLID a veces detectan lo mismo en
 la misma línea. Esos hallazgos se agrupan por tema (excepciones silenciadas, captura amplia,
@@ -1665,8 +1713,8 @@ by" (también detectado por). Después se calibra la severidad por tema: silenci
 
 ### Secretos
 
-Regla: `SECRET`. Todos los secretos son `HIGH`. Un archivo ilegible genera `SECRET-SCAN-ERROR`
-con nivel `ERROR`.
+Regla: `SECRET`. Todos los secretos son `HIGH`, salvo en archivos locales (más abajo). Un
+archivo ilegible genera `SECRET-SCAN-ERROR` con nivel `ERROR`.
 
 **Patrones de proveedor** (prácticamente sin falsos positivos, se aplican en todos los
 archivos, también en tests):
@@ -1715,13 +1763,34 @@ o un comentario `#`. Para evitar falsos positivos, los genéricos:
 En todos los casos se saltan las líneas de comentario (`#`, `//`, `-- `, `;`, `/*`, `* `) y se
 informa de un solo hallazgo por línea, el del patrón más específico.
 
+#### Secretos en archivos locales
+
+Un archivo de configuración local con credenciales reales (`config.yaml`, `.env`) que git ignora
+es una práctica habitual y legítima: el valor nunca llega al repositorio. Cuando el proyecto es
+un repositorio git, un secreto se informa como `LOW` con la regla `SECRET-LOCAL`, y no hace
+fallar `pipeline` ni `secrets`, si su archivo:
+
+- coincide con `.gitignore` (u otro archivo de exclusión de git),
+- no está versionado, y
+- nunca se ha commiteado en ninguna rama, etiqueta ni stash. Un archivo que se commiteó y luego
+  se retiró e ignoró sigue teniendo el valor en el historial, así que sigue siendo `HIGH`.
+
+El mensaje añade que el valor se queda en esa máquina, y el consejo de mantener el archivo fuera
+de copias de seguridad y carpetas compartidas o de leer el valor de una variable de entorno. Sin
+git, fuera de un repositorio, o cuando git se niega a leerlo (un repositorio de otro usuario, por
+ejemplo), todos los secretos siguen siendo `HIGH`. Git se ejecuta con el `core.fsmonitor` y los
+hooks del repositorio desactivados, para que un repositorio auditado no pueda hacer ejecutar sus
+propios comandos. Los hallazgos `SECRET-LOCAL` no se guardan en una
+[línea base](#línea-base): nunca hacen fallar el análisis, y la línea base, pensada para
+commitearse, copiaría fragmentos suyos al repositorio.
+
 ### Dockerfile
 
 Regla: `DOCKERFILE`.
 
 | Condición                                              | Severidad | Línea |
 |--------------------------------------------------------|-----------|-------|
-| La etapa final no tiene ningún `USER` con un usuario distinto de root | HIGH | 0 |
+| La etapa final no tiene ningún `USER` con un usuario distinto de root, y su `ENTRYPOINT`/`CMD` no cambia a uno | HIGH | 0 |
 | `USER root` o `USER 0`                                 | HIGH      | sí    |
 | `USER` sin usuario                                     | HIGH      | sí    |
 | `FROM` sin imagen                                      | HIGH      | sí    |
@@ -1731,7 +1800,18 @@ Regla: `DOCKERFILE`.
 Las instrucciones se leen en mayúsculas o minúsculas (`from`, `User`), y una línea que continúa
 la anterior (`\` al final) forma parte de esa instrucción. El contenedor ejecuta la última etapa:
 un `USER` en una etapa de build no la hace no-root, mientras que `FROM <etapa anterior>` conserva
-el `USER` de esa etapa. `FROM scratch`, `FROM <etapa anterior>` y las imágenes fijadas por digest
+el `USER`, el `ENTRYPOINT` y el `CMD` de esa etapa.
+
+Un `ENTRYPOINT` (o un `CMD`, si no hay `ENTRYPOINT`) que empieza cambiando a un usuario distinto
+de root cuenta como un `USER`: `setpriv --reuid`, `gosu USUARIO`, `su-exec USUARIO`,
+`runuser -u USUARIO`, `chpst -u USUARIO` y `s6-setuidgid USUARIO`, también detrás de `exec` o de
+un init (`tini`, `dumb-init`, `catatonit`). El contenedor conserva root solo hasta ese cambio, que
+es como puede pasar unas pocas capacidades (`NET_RAW`, `NET_ADMIN`) al proceso sin privilegios,
+algo que una instrucción `USER` no permite. Con un `ENTRYPOINT` en forma exec, el `CMD` se le
+añade como argumentos; uno en forma shell ignora el `CMD`, como hace Docker. Un usuario dado con
+una variable (`gosu $APP_USER`) no se puede juzgar, así que no cuenta.
+
+`FROM scratch`, `FROM <etapa anterior>` y las imágenes fijadas por digest
 (`@sha256:...`) no necesitan etiqueta, y `--platform=...` se ignora. En `localhost:5000/app` el
 `:5000` es el puerto del registro, no una etiqueta, así que la imagen se marca como no fijada.
 Un `FROM` que usa un argumento de build (`FROM $BASE`, `FROM python:${PY}`) se juzga con los
@@ -1849,17 +1929,31 @@ Regla: `SOLID-<principio>`.
 |----------------------|--------------------------------------------------------------------|-----------|
 | `SRP`                | Clase con más de 10 métodos                                        | MEDIUM    |
 | `OCP`                | Función con más de 12 ramas `if/elif` (el umbral de ruff y pylint) | MEDIUM    |
-| `DIP`                | Instanciación directa de una clase dentro de `__init__`            | LOW       |
+| `DIP`                | Instanciación directa dentro de `__init__` de una clase que no es un tipo de valor | LOW |
 | `GUARD`              | Más de 3 niveles de anidamiento                                    | MEDIUM    |
 | `STATE-SAFETY`       | Argumento por defecto mutable                                      | HIGH      |
 | `STATE-SAFETY`       | Uso de `global`                                                    | MEDIUM    |
 | `EXCEPTION-HYGIENE`  | `except:` sin tipo                                                 | HIGH      |
-| `EXCEPTION-HYGIENE`  | `except` que solo hace `pass` o `...`                              | HIGH (MEDIUM en el pipeline) |
+| `EXCEPTION-HYGIENE`  | Captura amplia (`except Exception` o `BaseException`) que solo hace `pass` o `...` | HIGH (MEDIUM en el pipeline) |
 | `EXCEPTION-HYGIENE`  | Captura amplia que devuelve `None` o un valor vacío (`{}`, `[]`, `""`...) en silencio | HIGH (MEDIUM en el pipeline) |
 | `EXCEPTION-HYGIENE`  | `raise NuevaExcepcion()` dentro de `except` sin `from exc`         | HIGH      |
 | `DATA-CONTRACT`      | `@dataclass` sin `slots=True`                                      | LOW       |
 
-En el pipeline estos hallazgos no cambian el código de salida.
+En el pipeline estos hallazgos no cambian el código de salida. `SRP`, `OCP`, `DIP`, `GUARD` y
+`DATA-CONTRACT` se listan en [Estilo y buenas prácticas](#seguridad-calidad-del-código-y-estilo).
+
+`DIP` no se comprueba en archivos de test, que construyen sus dobles a propósito, ni marca los
+tipos de valor, que son datos y no colaboradores que convenga inyectar: los
+tipos integrados, las excepciones, los valores de la biblioteca estándar (`Path`, `Lock`,
+`Decimal`...) y las dataclasses, clases attrs, `NamedTuple`, `TypedDict`, `Enum` y modelos
+pydantic del propio proyecto (también sus subclases definidas en el mismo módulo). Las clases
+importadas de otros módulos del proyecto se buscan en su archivo fuente: funcionan tanto
+`from app.models import Summary` como `from ..events import Signal`, también con un layout
+`src/`.
+
+Un `pass` sobre una excepción concreta (`except ValueError: pass` antes de una alternativa,
+`except KeyboardInterrupt: pass` al salir) es una decisión deliberada y no se marca; solo una
+captura amplia esconde fallos que nadie previó.
 
 ### Rendimiento
 
@@ -1879,8 +1973,9 @@ severidad de esta tabla.
 
 `.pop(0)` e `.insert(0, ...)` fuera de un bucle no se marcan, ni anteponer una ruta a
 `sys.path`. `re.compile` en un bucle no se marca si el patrón cambia en cada vuelta. Tampoco se
-marca `in` sobre unas pocas constantes (hasta 8) ni sobre valores que cambian en cada vuelta del
-bucle.
+marca `in` sobre un literal de hasta 8 elementos, contenga lo que contenga (constantes, miembros
+de un enum como `(State.HOME, State.GRACE)` o variables): su tamaño es fijo, así que cuesta lo
+mismo que buscar en un conjunto. Ni `in` sobre valores que cambian en cada vuelta del bucle.
 
 ### Calidad de suites de tests
 
@@ -1929,7 +2024,7 @@ Esquema `agentes.pipeline.v1`. Campos de primer nivel:
 | `files_scanned` | entero  | Archivos `.py` analizados.                                        |
 | `files_skipped` | entero  | Archivos que quedaron fuera por `--max-files`.                    |
 | `findings`      | lista   | Todos los hallazgos (objetos con `file`, `line`, `level`, `message`, `rule_id` y `category`). |
-| `findings_by_category` | objeto | Cuántos hallazgos hay de cada categoría: `security` y `quality`. |
+| `findings_by_category` | objeto | Cuántos hallazgos hay de cada categoría: `security`, `quality` y `style`. |
 | `inline_suppressed` | entero | Hallazgos [silenciados en su línea](#silenciar-un-hallazgo-en-su-línea). |
 | `baseline`      | objeto  | Solo con `--baseline`: `file`, `suppressed` (aceptados) y `unused` (entradas que ya no aparecen). |
 | `artifacts`     | objeto  | Rutas de `json`, `html` y `sarif`.                                |
@@ -1940,7 +2035,7 @@ campos propios:
 | Etapa               | Campos adicionales                                                              |
 |---------------------|---------------------------------------------------------------------------------|
 | `quality_sast`      | `files_scanned`, `files_total`, `files_skipped`, `engine` (`"bandit+ast"` o `"ast"`). |
-| `defensive_secrets` | `scan_errors`, `extra_config_files`, `files_scanned`, `files_total`, `files_skipped`. |
+| `defensive_secrets` | `scan_errors`, `local_secrets` (secretos en [archivos locales](#secretos-en-archivos-locales), que no hacen fallar la etapa), `extra_config_files`, `files_scanned`, `files_total`, `files_skipped`. |
 | `refactor_metrics`  | `files_analyzed`, `metrics` (líneas, comentarios, funciones, complejidades medias), `recommendations`, `errors`. |
 | `documentation`     | `files_analyzed`, `frameworks`, `errors`.                                       |
 | `infra_and_deps`    | `files_scanned`.                                                                |
@@ -1967,7 +2062,8 @@ de severidades:
 | `MEDIUM`                       | `warning`   |
 | `LOW`                          | `note`      |
 
-Cada regla lleva la etiqueta `security` o `maintainability` en `properties.tags`. Las de
+Cada regla lleva la etiqueta `security` o `maintainability` en `properties.tags`, y las de
+estilo llevan además `style`. Las de
 seguridad llevan además `security-severity` (9,5 crítico, 8,0 alto, 5,5 medio, 2,0 bajo), que
 es lo que GitHub Code Scanning usa para clasificarlas como alertas de seguridad y darles su
 gravedad.
@@ -1978,7 +2074,8 @@ este formato directamente.
 ### `pipeline.html`
 
 Página autónoma (sin recursos externos) con la tabla de etapas y la tabla de hallazgos
-(archivo, línea, nivel, tipo, regla y mensaje). Todo el contenido procedente del proyecto analizado
+(archivo, línea, nivel, categoría, regla y mensaje). Si hay hallazgos de estilo, un aviso encima
+de la tabla dice que son sugerencias que no hacen fallar la auditoría. Todo el contenido procedente del proyecto analizado
 se escapa.
 
 ### Salida `--json` de cada comando
@@ -2024,7 +2121,8 @@ Review the file before committing it: everything it lists will stop failing the 
 ```
 
 Solo se guardan los hallazgos que harían fallar el análisis: los bloqueantes y todos los
-secretos. Los medios y bajos no hacen falta.
+secretos salvo los de [archivos locales](#secretos-en-archivos-locales). Los medios y bajos no
+hacen falta.
 
 ### Usarla
 
@@ -2102,7 +2200,8 @@ except Exception:  # agentes: ignore - frontera del SDK, cualquier error se info
   `exception-swallow`, `mutable-default`, `blocking-async`, `weak-hash`, `dynamic-exec`, `shell`,
   `pickle`, `yaml-load`, `assert`, `sql`, `docstring`, `too-many-args`, `open-without-with`,
   `toctou`, `path-traversal`, `no-timeout`, `tls-verify`, `jinja`, `insecure-random`,
-  `hardcoded-secret`, `global-state` y `too-many-branches`.
+  `hardcoded-secret`, `global-state`, `too-many-branches` y `broad-except-reported` (un
+  `except Exception` que informa del error; `broad-except` también lo silencia).
 
 También se respetan los comentarios de ruff/flake8 y Bandit cuando su código equivale a una regla
 propia, para no repetir la justificación con dos sintaxis:

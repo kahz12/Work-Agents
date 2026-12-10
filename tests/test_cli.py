@@ -653,6 +653,20 @@ def test_vulns_text_with_constraints_that_block_the_fix(run, tmp_path, simulated
     assert "Upgrade each package to at least the fixed version" in out
 
 
+def test_vulns_points_out_ranges_without_a_lock_file(run, tmp_path, simulated_network):
+    (tmp_path / "requirements.txt").write_text("requests>=2\n", encoding="utf-8")
+    site = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages" / "requests-2.32.3.dist-info"
+    site.mkdir(parents=True)
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (site / "METADATA").write_text("Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n", encoding="utf-8")
+    code, out, _ = run("vulns", str(tmp_path), "--no-color")
+    assert code == 0 and "declared with ranges and there is no lock file" in out
+
+    (tmp_path / "poetry.lock").write_text("", encoding="utf-8")
+    code, out, _ = run("vulns", str(tmp_path), "--no-color")
+    assert code == 0 and "no lock file" not in out
+
+
 def test_vulns_when_osv_does_not_respond(run, tmp_path, simulated_network, monkeypatch):
     from agentes.quality import vulnerabilities
 

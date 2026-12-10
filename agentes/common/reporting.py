@@ -40,6 +40,8 @@ _SAST_SARIF_RULES: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
      "Weak cryptographic hash function (MD5/SHA-1)."),
     ("SAST-BARE-EXCEPT", re.compile(r"bare 'except:'", re.I),
      "Bare except clause with no exception type."),
+    ("SAST-BROAD-EXCEPT-REPORTED", re.compile(r"Use of 'except Exception:' that reports the error", re.I),
+     "Broad catch of Exception that reports the error; narrowing the type is advisable away from a boundary."),
     ("SAST-BROAD-EXCEPT", re.compile(r"Use of 'except Exception:'", re.I),
      "Broad catch of Exception without narrowing the type."),
     ("SAST-EXCEPT-PASS", re.compile(r"Try, Except, (?:Pass|Continue)|silences", re.I),
@@ -101,6 +103,7 @@ _SARIF_RULE_DESCRIPTIONS: Dict[str, str] = dict((
     *((rule_id, desc) for rule_id, _, desc in _SAST_SARIF_RULES),
     *((rule_id, desc) for rule_id, _, desc in _SECRET_SARIF_RULES),
     ("SECRET-GENERIC", "Possible embedded secret, detected by its key name."),
+    ("SECRET-LOCAL", "Secret in a local file that git ignores and has never committed."),
     ("DOCKERFILE", "Security or best-practice issue in a Dockerfile."),
     ("SYSTEMD", "Missing or weak hardening directive in a systemd unit."),
     ("K8S-POD", "Missing securityContext hardening in a Kubernetes Pod."),
@@ -141,7 +144,7 @@ _SECURITY_SEVERITY = {"CRITICAL": "9.5", "ERROR": "8.0", "HIGH": "8.0", "MEDIUM"
 
 
 def _sarif_rule_meta(rule_id: str, level: str, item: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    from .rules import SECURITY, category
+    from .rules import SECURITY, STYLE, category
 
     desc = _SARIF_RULE_DESCRIPTIONS.get(rule_id, f"Finding reported by rule {rule_id}.")
     meta: Dict[str, Any] = {
@@ -156,6 +159,8 @@ def _sarif_rule_meta(rule_id: str, level: str, item: Optional[Dict[str, Any]] = 
             severity = _SECURITY_SEVERITY.get(str(item.get("level", "MEDIUM")).upper())
             if severity:
                 meta["properties"]["security-severity"] = severity
+        elif category(item) == STYLE:
+            meta["properties"] = {"tags": ["maintainability", "style"]}
         else:
             meta["properties"] = {"tags": ["maintainability"]}
     return meta
@@ -269,10 +274,12 @@ def write_html_summary(report: Dict[str, Any], output_path: str) -> str:
 
     findings_section = ""
     if findings:
-        from .rules import CATEGORY_LABELS, category
+        from .rules import CATEGORY_LABELS, STYLE, STYLE_NOTE, category
 
         f_rows = []
+        has_style = False
         for item in findings:
+            has_style = has_style or category(item) == STYLE
             lvl = str(item.get("level", "")).upper()
             lvl_color = "#dc2626" if lvl in ("CRITICAL", "HIGH", "ERROR") else ("#ca8a04" if lvl == "MEDIUM" else "#94a3b8")
             file_disp = _format_finding_uri(item.get("file", "unknown"), base_dir=base_dir)
@@ -284,8 +291,10 @@ def write_html_summary(report: Dict[str, Any], output_path: str) -> str:
                 f"<td>{_esc(item.get('rule_id', ''))}</td>"
                 f"<td>{_esc(item.get('message', ''))}</td></tr>"
             )
+        style_note = (f"<p class='meta'>{_esc(CATEGORY_LABELS[STYLE])}: {_esc(STYLE_NOTE)}</p>"
+                      if has_style else "")
         findings_section = (
-            f"<h2>Findings ({len(findings)})</h2>"
+            f"<h2>Findings ({len(findings)})</h2>{style_note}"
             "<table><thead><tr><th>File</th><th>Line</th><th>Level</th><th>Category</th><th>Rule</th>"
             "<th>Message</th></tr></thead>"
             f"<tbody>{''.join(f_rows)}</tbody></table>"

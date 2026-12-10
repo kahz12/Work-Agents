@@ -292,6 +292,35 @@ def sast(files: Iterable[str], *, prefer_bandit: bool = True) -> List[Finding]:
     return merge_duplicates(findings)
 
 
+# Rule of a secret found in a file git ignores and has never committed (see mark_local_secrets).
+LOCAL_FILE_RULE = "SECRET-LOCAL"
+_LOCAL_SECRET_NOTE = (" The file is ignored by git and has never been committed, so the value stays on this "
+                      "machine: keep the file out of backups and shared folders, or read the value from an "
+                      "environment variable.")
+
+
+def is_failing_secret(finding: Finding) -> bool:
+    """True for every secret finding except one in a local file, which is reported without failing."""
+    return finding.rule_id != LOCAL_FILE_RULE
+
+
+def mark_local_secrets(findings: List[Finding]) -> List[Finding]:
+    """
+    Downgrade to LOW, under LOCAL_FILE_RULE, the secrets found in files that git ignores and
+    has never committed. They are reported so they can be reviewed, without failing the audit.
+    Everything else, scan errors included, is returned unchanged.
+    """
+    from .git_status import local_only
+
+    candidates = {f.file for f in findings if f.rule_id == "SECRET"}
+    local = local_only(sorted(candidates)) if candidates else set()
+    if not local:
+        return findings
+    return [Finding(f.file, f.line, "LOW", f.message + _LOCAL_SECRET_NOTE, LOCAL_FILE_RULE)
+            if f.rule_id == "SECRET" and f.file in local else f
+            for f in findings]
+
+
 def scan_secrets(path: str) -> List[Finding]:
     """Secrets in one file. An unreadable file yields an ERROR finding, never an empty list."""
     from ..defensive.config_manager import ConfigManager

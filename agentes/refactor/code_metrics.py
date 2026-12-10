@@ -149,9 +149,10 @@ def _bound_names(loop: ast.AST) -> Set[str]:
     return bound
 
 
-# A membership test against a small literal of constants is cheap enough (and often the
-# clearest code), so only literals of at least this many constants are reported.
-_MIN_CONST_LOOKUP_LEN = 9
+# A membership test against a literal costs one comparison per element, and a literal has a
+# fixed size: below this many elements the test is as cheap as a set lookup (and often the
+# clearest code), whether it holds constants, enum members or variables.
+_MIN_LITERAL_LOOKUP_LEN = 9
 
 
 def _is_loop_invariant(exprs: Iterable[ast.AST], bound: Set[str]) -> bool:
@@ -397,9 +398,7 @@ class PerformanceAuditor(ast.NodeVisitor):
             for op, comp in zip(node.ops, node.comparators):
                 if not (isinstance(op, (ast.In, ast.NotIn)) and isinstance(comp, (ast.List, ast.Tuple))):
                     continue
-                all_const = all(isinstance(e, ast.Constant) for e in comp.elts)
-                min_len = _MIN_CONST_LOOKUP_LEN if all_const else 2
-                if len(comp.elts) >= min_len and _is_loop_invariant(comp.elts, bound):
+                if len(comp.elts) >= _MIN_LITERAL_LOOKUP_LEN and _is_loop_invariant(comp.elts, bound):
                     self.findings.append((
                         node.lineno,
                         _BIG_O,

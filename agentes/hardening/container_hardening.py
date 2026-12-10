@@ -1,6 +1,89 @@
+import json
 import os
 import re
-from typing import Dict, List, Optional, Tuple
+import shlex
+from typing import Dict, List, NamedTuple, Optional, Tuple
+
+# Process supervisors that only forward signals and reap zombies before running the real command.
+_INIT_WRAPPERS = frozenset({"tini", "tini-static", "dumb-init", "catatonit"})
+# Tools that run the command as another user and take that user as their first positional argument.
+_POSITIONAL_DROPPERS = frozenset({"gosu", "su-exec", "s6-setuidgid"})
+
+
+def _exec_argv(text: str) -> Optional[List[str]]:
+    """
+    The argument list of a CMD or ENTRYPOINT: the JSON array of the exec form, or the shell
+    form split as the shell would. None when it cannot be read.
+    """
+    text = text.strip()
+    if text.startswith("["):
+        try:
+            argv = json.loads(text)
+        except ValueError:
+            return None
+        return [str(a) for a in argv] if isinstance(argv, list) else None
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return None
+
+
+def _is_unprivileged(user: str) -> bool:
+    """A user literally given and other than root. A variable cannot be judged here."""
+    name = user.split(":")[0].strip()
+    return bool(name) and "$" not in name and name not in ("root", "0")
+
+
+def _option_value(argv: List[str], names: Tuple[str, ...]) -> Optional[str]:
+    """Value of the first of the options in names, written '--opt=value' or '--opt value'."""
+    for i, arg in enumerate(argv):
+        if arg == "--":
+            return None
+        for name in names:
+            if arg == name and i + 1 < len(argv):
+                return argv[i + 1]
+            if name.startswith("--") and arg.startswith(name + "="):
+                return arg[len(name) + 1:]
+    return None
+
+
+def _drops_privileges(argv: List[str]) -> bool:
+    """
+    True when the command starts by switching to an unprivileged user: setpriv --reuid,
+    gosu/su-exec/s6-setuidgid USER, runuser -u USER or chpst -u USER, possibly behind an init
+    wrapper such as tini or dumb-init. The container starts as root, so it can keep only the
+    capabilities it needs before the switch, which a USER instruction does not allow.
+    """
+    args = list(argv)
+    if args and args[0] == "exec":
+        args = args[1:]
+    while args and os.path.basename(args[0]) in _INIT_WRAPPERS:
+        args = args[1:]
+        while args and args[0].startswith("-"):
+            done = args[0] == "--"
+            args = args[1:]
+            if done:
+                break
+    if not args:
+        return False
+    tool, rest = os.path.basename(args[0]), args[1:]
+    if tool == "setpriv":
+        user = _option_value(rest, ("--reuid",))
+    elif tool in ("runuser", "chpst"):
+        user = _option_value(rest, ("-u", "--user"))
+    elif tool in _POSITIONAL_DROPPERS:
+        user = next((a for a in rest if not a.startswith("-")), None)
+    else:
+        return False
+    return user is not None and _is_unprivileged(user)
+
+
+class _Stage(NamedTuple):
+    """What a build stage leaves to the stages built from it."""
+
+    has_user: bool
+    entrypoint: Optional[str]
+    cmd: Optional[str]
 
 
 class ContainerHardening:
@@ -91,6 +174,11 @@ CMD ["python3", "main.py"]
         image starts as root, and 'FROM <earlier stage>' keeps that stage's user. What runs is
         the last stage, so a USER in a build stage does not make the container non-root.
 
+        An ENTRYPOINT or CMD that starts by switching to an unprivileged user (setpriv --reuid,
+        gosu, su-exec, runuser -u...) counts as a USER: the container keeps root only until
+        that switch, which is how it can hand a few capabilities over to the unprivileged
+        process.
+
         A FROM line may use the build arguments declared before the first FROM ('ARG
         BASE=python:3.12', then 'FROM $BASE'): the image is judged with their defaults, and not
         at all when one has none.
@@ -102,12 +190,14 @@ CMD ["python3", "main.py"]
         with open(filepath, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
-        # Whether a non-root USER was given: in the stage being read, and in each named stage
-        # ('FROM python:3.12 AS build' -> 'build'), which a later FROM may start from. Docker
-        # matches stage names in any case.
+        # Whether a non-root USER was given, and the ENTRYPOINT and CMD: in the stage being read,
+        # and in each named stage ('FROM python:3.12 AS build' -> 'build'), which a later FROM
+        # may start from. Docker matches stage names in any case.
         has_user = user_in_earlier_stage = False
+        entrypoint: Optional[str] = None
+        cmd: Optional[str] = None
         stage_name = ""
-        stages: Dict[str, bool] = {}
+        stages: Dict[str, _Stage] = {}
         final_stage_line = 0
         continued = False
         build_args: Dict[str, Optional[str]] = {}   # declared before the first FROM: name -> default
@@ -127,6 +217,8 @@ CMD ["python3", "main.py"]
             parts = line_str.split(None, 1)
             instruction, rest = parts[0].upper(), parts[1] if len(parts) > 1 else ""
             args = rest.split()
+            if instruction in ("ENTRYPOINT", "CMD"):
+                rest = ContainerHardening._full_instruction(lines, idx)
 
             if instruction == "ARG" and not final_stage_line:
                 # 'ARG NAME', 'ARG NAME=value', 'ARG A=1 B="2"'.
@@ -136,14 +228,14 @@ CMD ["python3", "main.py"]
 
             elif instruction == "FROM":
                 if stage_name:
-                    stages[stage_name] = has_user
+                    stages[stage_name] = _Stage(has_user, entrypoint, cmd)
                 user_in_earlier_stage = user_in_earlier_stage or has_user
                 # Flags come first: 'FROM --platform=linux/amd64 python:3.12 AS build'.
                 args = [a for a in args if not a.startswith("--")]
                 image = ContainerHardening._expand(args[0], build_args) if args else ""
                 stage_name = args[2].lower() if len(args) > 2 and args[1].lower() == "as" else ""
                 final_stage_line = idx
-                has_user = stages.get((image or "").lower(), False)
+                has_user, entrypoint, cmd = stages.get((image or "").lower(), _Stage(False, None, None))
                 if image == "":
                     findings.append((idx, "HIGH", "Malformed 'FROM' instruction with no base image."))
                 elif image is not None and image.lower() != "scratch" and image.lower() not in stages \
@@ -161,6 +253,13 @@ CMD ["python3", "main.py"]
                 else:
                     has_user = True
 
+            elif instruction == "ENTRYPOINT":
+                entrypoint = rest
+            elif instruction == "CMD":
+                cmd = rest
+
+        if not has_user and ContainerHardening._starts_unprivileged(entrypoint, cmd):
+            has_user = True
         if not has_user:
             if user_in_earlier_stage:
                 findings.append((0, "HIGH", f"The final stage (FROM on line {final_stage_line}) has no "
@@ -171,6 +270,39 @@ CMD ["python3", "main.py"]
                                             "The container will run as root by default."))
 
         return findings
+
+    @staticmethod
+    def _full_instruction(lines: List[str], idx: int) -> str:
+        """
+        Arguments of the instruction starting on line idx (1-based), joining the lines it
+        continues onto with a trailing '\\'. Blank and comment lines inside it are skipped, as
+        Docker does.
+        """
+        pieces: List[str] = []
+        for raw in lines[idx - 1:]:
+            text = raw.strip()
+            if pieces and (not text or text.startswith("#")):
+                continue
+            continues = text.endswith("\\")
+            pieces.append(text[:-1] if continues else text)
+            if not continues:
+                break
+        parts = " ".join(p.strip() for p in pieces).split(None, 1)
+        return parts[1] if len(parts) > 1 else ""
+
+    @staticmethod
+    def _starts_unprivileged(entrypoint: Optional[str], cmd: Optional[str]) -> bool:
+        """
+        Whether the command the container runs switches to an unprivileged user first. With an
+        exec-form ENTRYPOINT, CMD is appended to it as arguments; a shell-form one ignores CMD.
+        """
+        command = entrypoint if entrypoint is not None else cmd
+        argv = _exec_argv(command) if command is not None else None
+        if not argv:
+            return False
+        if entrypoint is not None and entrypoint.lstrip().startswith("[") and cmd is not None:
+            argv += _exec_argv(cmd) or []
+        return _drops_privileges(argv)
 
     @staticmethod
     def generate_hardened_dockerfile(target_path: str) -> str:

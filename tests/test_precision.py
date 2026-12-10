@@ -427,9 +427,11 @@ def only_changes_outside(patterns, lines):
     assert sum("re.compile" in m for m in _perf(tmp_path, code)) == 3
 
 
-def test_in_against_a_short_tuple_or_list_of_constants_is_not_reported(tmp_path):
+def test_in_against_a_short_literal_is_not_reported(tmp_path):
+    # A literal has a fixed size: a handful of comparisons costs the same as a set lookup,
+    # whether it holds constants, enum members or variables.
     code = '''
-def filter_items(items, pairs, x):
+def filter_items(items, pairs, devices, x, a, b):
     for item in items:
         if item in ("env", "logs"):
             pass
@@ -437,6 +439,11 @@ def filter_items(items, pairs, x):
             pass
         if item in ["a", "b", "c"]:
             pass
+        if item in [a, b]:
+            pass
+    for device in devices:
+        if device.state not in (PresenceState.HOME, PresenceState.GRACE):
+            continue
     for a, b in pairs:
         if x in [a, b]:
             return True
@@ -445,15 +452,15 @@ def filter_items(items, pairs, x):
     assert _perf(tmp_path, code) == []
 
 
-def test_in_against_a_large_or_rebuilt_collection_is_reported_once(tmp_path):
+def test_in_against_a_large_literal_is_reported_once_per_comparison(tmp_path):
     code = '''
-def search(items, a, b, c, d, y):
+def search(items, a, b, c, d, e, f, g, h, i, y):
     for x in items:
         if x in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
             pass
-        if x in [a, b]:
+        if x in [a, b, c, d, e, f, g, h, i]:
             pass
-        if x in [a, b] and y in [c, d]:
+        if x in [a, b, c, d, e, f, g, h, i] and y in (a, b, c, d, e, f, g, h, i):
             pass
 '''
     msgs = _perf(tmp_path, code)
@@ -629,6 +636,170 @@ def test_solid_dip_and_data_contract_without_false_positives(tmp_path):
     assert len(mutable_msgs) == 1
     assert "frozen=True" not in mutable_msgs[0]
     assert "slots=True" in mutable_msgs[0]
+
+
+# --- Exception hygiene and value types in __init__ -------------------------------------------
+
+def _solid(path):
+    from agentes.refactor.solid_checker import SOLIDChecker
+    return SOLIDChecker.audit_file(str(path))
+
+
+def test_passing_on_a_specific_exception_is_a_deliberate_choice(tmp_path):
+    src = tmp_path / "handlers.py"
+    src.write_text(
+        "import asyncio\n"
+        "def parse(text):\n"
+        "    try:\n"
+        "        return float(text)\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "    return None\n"
+        "def push(queue, item):\n"
+        "    try:\n"
+        "        queue.put_nowait(item)\n"
+        "    except (asyncio.QueueFull, KeyError):\n"
+        "        ...\n"
+        "def main():\n"
+        "    try:\n"
+        "        run()\n"
+        "    except KeyboardInterrupt:\n"
+        "        pass\n"
+        "def broad():\n"
+        "    try:\n"
+        "        run()\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "def broad_in_tuple():\n"
+        "    try:\n"
+        "        run()\n"
+        "    except (ValueError, BaseException):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    hygiene = [line for line, p, _, _ in _solid(src) if p == "EXCEPTION-HYGIENE"]
+    assert hygiene == [21, 26]
+
+
+def _dip_names(path):
+    return sorted(msg.split("'")[1] for _, p, _, msg in _solid(path) if p == "DIP")
+
+
+def test_value_types_built_in_init_are_not_hidden_dependencies(tmp_path):
+    src = tmp_path / "bridge.py"
+    src.write_text(
+        "from dataclasses import dataclass\n"
+        "from enum import Enum\n"
+        "from typing import NamedTuple\n"
+        "import attr\n"
+        "from pydantic import BaseModel\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class Envelope:\n"
+        "    topic: str\n"
+        "class Point(NamedTuple):\n"
+        "    x: int\n"
+        "class Mode(Enum):\n"
+        "    ON = 1\n"
+        "@attr.s\n"
+        "class Legacy:\n"
+        "    pass\n"
+        "class Settings(BaseModel):\n"
+        "    name: str = ''\n"
+        "class MqttSettings(Settings):\n"
+        "    pass\n"
+        "class Bridge:\n"
+        "    def __init__(self):\n"
+        "        self.last = Envelope(topic='t')\n"
+        "        self.origin = Point(0)\n"
+        "        self.mode = Mode(1)\n"
+        "        self.legacy = Legacy()\n"
+        "        self.settings = MqttSettings()\n"
+        "        self.client = MqttClient()\n",
+        encoding="utf-8",
+    )
+    assert _dip_names(src) == ["MqttClient"]
+
+
+def test_value_types_imported_from_the_project_are_recognised(tmp_path):
+    # src layout: src/app/bridge/client.py imports from app.models (absolute) and from ..events (relative).
+    pkg = tmp_path / "src" / "app"
+    (pkg / "bridge").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "bridge" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "models.py").write_text(
+        "from dataclasses import dataclass\n"
+        "@dataclass(frozen=True)\n"
+        "class Summary:\n"
+        "    total: int = 0\n"
+        "class Repository:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (pkg / "events.py").write_text(
+        "from typing import NamedTuple\n"
+        "class Signal(NamedTuple):\n"
+        "    name: str\n",
+        encoding="utf-8",
+    )
+    client = pkg / "bridge" / "client.py"
+    client.write_text(
+        "from app.models import Repository, Summary as Totals\n"
+        "from ..events import Signal\n"
+        "from elsewhere import Unknown\n"
+        "class Client:\n"
+        "    def __init__(self):\n"
+        "        self.totals = Totals()\n"
+        "        self.first = Signal('start')\n"
+        "        self.repo = Repository()\n"
+        "        self.other = Unknown()\n",
+        encoding="utf-8",
+    )
+    assert _dip_names(client) == ["Repository", "Unknown"]
+
+    # When the imported module changes, the new definition is the one that counts.
+    (pkg / "models.py").write_text(
+        "class Summary:\n"
+        "    pass\n"
+        "class Repository:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    os.utime(pkg / "models.py", ns=(1, 1))
+    assert _dip_names(client) == ["Repository", "Totals", "Unknown"]
+
+    # An imported module that does not parse tells nothing, so its classes are judged by name.
+    (pkg / "events.py").write_text("class Signal(NamedTuple:\n", encoding="utf-8")
+    assert _dip_names(client) == ["Repository", "Signal", "Totals", "Unknown"]
+
+
+def test_dip_is_not_checked_in_test_files(tmp_path):
+    source = (
+        "class FakeBridge:\n"
+        "    def __init__(self):\n"
+        "        self.client = MqttClient()\n"
+    )
+    for name in ("test_bridge.py", "bridge_test.py", "conftest.py", "bridge.py"):
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    assert [name for name in ("test_bridge.py", "bridge_test.py", "conftest.py", "bridge.py")
+            if _dip_names(tmp_path / name)] == ["bridge.py"]
+
+
+def test_value_bases_can_be_qualified(tmp_path):
+    src = tmp_path / "modes.py"
+    src.write_text(
+        "import enum\n"
+        "import typing\n"
+        "class Mode(enum.IntEnum):\n"
+        "    ON = 1\n"
+        "class Pair(typing.NamedTuple):\n"
+        "    a: int\n"
+        "class Holder:\n"
+        "    def __init__(self):\n"
+        "        self.mode = Mode(1)\n"
+        "        self.pair = Pair(1)\n",
+        encoding="utf-8",
+    )
+    assert _dip_names(src) == []
 
 
 # --- Deduplication across stages, and unambiguous secrets in comments --------------------
@@ -1163,6 +1334,82 @@ def test_bandit_ignores_test_fixtures_in_tests_but_not_in_code(tmp_path, monkeyp
     batch = analyzer._analyze_batch_with_bandit([test_path, code_path])
     assert [line for line, _, _ in batch[test_path]] == [4]           # only the shell call
     assert [line for line, _, _ in batch[code_path]] == [1, 2, 3, 4]  # application code keeps all
+
+
+def test_bandit_import_warnings_are_left_to_the_checks_of_each_use(tmp_path, monkeypatch):
+    # pickle, subprocess and XML imports are checked where they are used (B301, B602-B607,
+    # B313-B319). Telnet, FTP and pycrypto have no such check, so their imports still count.
+    (tmp_path / "mod.py").touch()
+    path = str(tmp_path / "mod.py")
+    codes = ("B403", "B404", "B405", "B406", "B407", "B408", "B409", "B401", "B402", "B413")
+    results = [_bandit_result(path, code, line=n, severity="LOW") for n, code in enumerate(codes, 1)]
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": results}))
+    assert [line for line, _, _ in analyzer._analyze_batch_with_bandit([path])[path]] == [8, 9, 10]
+
+
+PROCESS_CALLS = """import os, subprocess, sys
+from pathlib import Path
+subprocess.run(["ffmpeg", "-i", "x"])
+subprocess.run([sys.executable, "-m", "pip"])
+subprocess.check_call([str(sys.executable), "-I"])
+subprocess.run(cmd)
+subprocess.Popen([app_name])
+os.execl(str(PYTHON_BIN), "x")
+os.execv(Path("/usr/bin/env"), ["env"])
+subprocess.run(["git", "status"]); subprocess.run(other)
+subprocess.run(args=["ls"])
+subprocess.run([*base, "x"])
+os.spawnv(os.P_WAIT, "/bin/true", ["true"])
+"""
+
+
+def test_bandit_process_calls_are_kept_when_the_program_comes_from_data(tmp_path, monkeypatch):
+    for name in ("runner.py", "test_runner.py"):
+        (tmp_path / name).write_text(PROCESS_CALLS, encoding="utf-8")
+    code_path, test_path = str(tmp_path / "runner.py"), str(tmp_path / "test_runner.py")
+    lines = {"B603": (3, 4, 5, 6, 7, 10, 11, 12), "B606": (8, 9, 13), "B607": (3,)}
+    results = [_bandit_result(p, code, line=n, severity="LOW") for p in (code_path, test_path)
+               for code, numbers in lines.items() for n in numbers]
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": results}))
+    batch = analyzer._analyze_batch_with_bandit([code_path, test_path])
+    # Fixed programs (a literal, sys.executable) are dropped; variables, a starred first element
+    # and a line that also runs something else keep the finding. B607 (partial path) stays.
+    assert sorted(line for line, _, msg in batch[code_path] if "B603" in msg or "B606" in msg) == [6, 7, 8, 10, 12]
+    assert [line for line, _, msg in batch[code_path] if "B607" in msg] == [3]
+    # A test runs tools to set up its scenario: none of the three is reported there.
+    assert batch[test_path] == []
+
+
+def test_bandit_unparsable_file_keeps_every_process_call(tmp_path, monkeypatch):
+    (tmp_path / "broken.py").write_text('subprocess.run(["ls"]\n', encoding="utf-8")
+    path = str(tmp_path / "broken.py")
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": [_bandit_result(path, "B603", line=1)]}))
+    assert len(analyzer._analyze_batch_with_bandit([path])[path]) == 1
+
+
+def test_bandit_hardcoded_password_that_is_a_description_is_dropped(tmp_path, monkeypatch):
+    source = (
+        "SERVICES = {\n"
+        '    "HASS_TOKEN": "Home Assistant (smart home)",\n'
+        '    "API_TOKEN": "s3cr3t-value",\n'
+        "}\n"
+        'DB_PASSWORD = "correct horse, battery staple"\n'
+        'def connect(token="Token for the admin panel:"):\n'
+        "    pass\n"
+        'login(password="open sesame (dev)")\n'
+    )
+    (tmp_path / "settings.py").write_text(source, encoding="utf-8")
+    path = str(tmp_path / "settings.py")
+    values = {2: ("B105", "Home Assistant (smart home)"), 3: ("B105", "s3cr3t-value"),
+              5: ("B105", "correct horse, battery staple"), 6: ("B107", "Token for the admin panel:"),
+              8: ("B106", "open sesame (dev)"), 4: ("B105", "not on this line (at all)")}
+    results = [dict(_bandit_result(path, code, line=n, severity="LOW"),
+                    issue_text=f"Possible hardcoded password: '{value}'") for n, (code, value) in values.items()]
+    results.append(_bandit_result(path, "B105", line=7, severity="LOW"))  # a wording we do not know
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": results}))
+    # Kept: a value with no prose, password-like names (a passphrase has spaces), a value whose
+    # name cannot be read from its line, and a message in an unknown wording.
+    assert sorted(line for line, _, _ in analyzer._analyze_batch_with_bandit([path])[path]) == [3, 4, 5, 7, 8]
 
 
 def test_bandit_returns_paths_exactly_as_requested(tmp_path, monkeypatch):

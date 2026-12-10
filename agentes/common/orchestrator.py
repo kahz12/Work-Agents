@@ -204,6 +204,19 @@ def _iter_dependency_manifests(target: str, *, reports_dir: Optional[str] = None
     return sorted(files)
 
 
+_LOCK_FILES = frozenset({"poetry.lock", "pipfile.lock", "package-lock.json", "uv.lock", "pdm.lock", "pylock.toml"})
+
+
+def _has_lock_file(root: str, manifests: List[str]) -> bool:
+    """True when the project pins its full dependency tree in a lock file, next to the root or among the manifests."""
+    try:
+        names = {name.lower() for name in os.listdir(root)}
+    except OSError:
+        names = set()
+    names.update(os.path.basename(m).lower() for m in manifests)
+    return bool(names & _LOCK_FILES)
+
+
 def dependency_vulnerability_stage(
     target: str,
     *,
@@ -258,6 +271,11 @@ def dependency_vulnerability_stage(
     parts = [f"{len(items)} vulnerabilities ({high} high/critical) in {result.checked} packages"]
     if result.installed:
         parts.append(f"{result.installed} installed in {', '.join(stage['environments'])}")
+        # The installed versions are the ones checked, but without a lock file a fresh install
+        # (a container build, another machine) may resolve the ranges to other versions.
+        if result.unpinned:
+            lock_note = "" if _has_lock_file(root, manifests) else " and no lock file, so a fresh install may differ"
+            parts.append(f"{result.unpinned} declared with ranges{lock_note}")
     elif result.unpinned:
         parts.append(f"{result.unpinned} without an exact version (cannot be checked)")
     if result.blocked_fixes:
@@ -430,25 +448,31 @@ def _secrets_stage(run: _PipelineRun, not_scanned: Set[str]) -> Tuple[Dict[str, 
     secret_files = [f for f in _iter_secret_scan_files(run.target, run.scanned, reports_dir=run.reports_dir)
                     if os.path.abspath(f) not in not_scanned]
     extra_config_count = len(secret_files) - len(run.scanned)
+    found: List[Finding] = []
+    for fp in secret_files:
+        found.extend(audits.scan_secrets(fp))
     secret_findings: List[Dict[str, Any]] = []
     scan_errors: List[Dict[str, Any]] = []
-    for fp in secret_files:
-        for item in audits.scan_secrets(fp):
-            # An unreadable file never counts as clean: it is listed separately and fails the stage too.
-            (scan_errors if item.rule_id == "SECRET-SCAN-ERROR" else secret_findings).append(item.to_dict())
+    for item in audits.mark_local_secrets(found):
+        # An unreadable file never counts as clean: it is listed separately and fails the stage too.
+        (scan_errors if item.rule_id == "SECRET-SCAN-ERROR" else secret_findings).append(item.to_dict())
     secret_findings, scan_errors = run.keep(secret_findings), run.keep(scan_errors)
+    failing = [f for f in secret_findings if audits.is_failing_secret(Finding.from_dict(f))]
+    local_count = len(secret_findings) - len(failing)
 
-    extra_note = f" (+{extra_config_count} config)" if extra_config_count else ""
+    extra_note = f" + {extra_config_count} config files" if extra_config_count else ""
     stage = {
         "name": "defensive_secrets",
-        "status": "fail" if (secret_findings or scan_errors) else "ok",
+        "status": "fail" if (failing or scan_errors) else "ok",
         "summary": (
-            f"{len(secret_findings)} possible secrets/insecure settings "
-            f"in {len(run.scanned)} of {len(run.py_files)} files{extra_note}{run.truncated_note}"
+            f"{len(failing)} possible secrets/insecure settings "
+            f"in {len(run.scanned)} of {len(run.py_files)} .py files{extra_note}{run.truncated_note}"
+            + (f" · {local_count} in local files ignored by git (not failing)" if local_count else "")
             + (f" · {len(scan_errors)} unreadable" if scan_errors else "")
         ),
         "findings_count": len(secret_findings) + len(scan_errors),
         "scan_errors": len(scan_errors),
+        "local_secrets": local_count,
         "extra_config_files": extra_config_count,
         **run.coverage,
     }

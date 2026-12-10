@@ -550,6 +550,7 @@ def test_multi_file_pipeline_secrets_metrics_openapi_and_infra(tmp_path):
     # .env files are scanned alongside the Python code for exposed credentials.
     secrets_stage = next(s for s in report["stages"] if s["name"] == "defensive_secrets")
     assert secrets_stage["extra_config_files"] >= 1
+    assert f"+ {secrets_stage['extra_config_files']} config files" in secrets_stage["summary"]
     assert any(f["rule_id"] == "SECRET" and f["file"].endswith(".env") for f in report["findings"])
 
     # Structural metrics aggregate every module in the project, not just __init__.py.

@@ -197,26 +197,44 @@ Everything an auditor detects is a **finding** with these fields:
 | `level`   | Severity, see the next table.                                                        |
 | `message` | Description and recommendation.                                                       |
 | `rule_id` | Rule identifier, see the [rule catalog](#rule-catalog).                              |
-| `category` | `security` (a security risk) or `quality` (reliability, maintainability or performance). Only in the commands' JSON output and in `pipeline.json`. |
+| `category` | `security` (a security risk), `quality` (code that can fail or misbehave: reliability, performance) or `style` (a style or best-practice suggestion). Only in the commands' JSON output and in `pipeline.json`. |
 
-### Security and code quality
+### Security, code quality and style
 
-The console splits findings into two sections, **Security** and **Code quality**, so a security risk does not get buried among missing docstrings. When
-an analysis that looks for security problems (`pipeline`, `analyze`) finds none, it says so:
+The console splits findings into three sections, **Security**, **Code quality** and **Style and
+best practices**, so a security risk does not get buried among missing docstrings, and what
+deserves a fix stands apart from what is a matter of taste. When an analysis that looks for
+security problems (`pipeline`, `analyze`) finds none, it says so. The style section opens with a
+note saying its findings are suggestions:
 
 ```text
 [OK] No security findings.
 
-Code quality (87): 68 medium, 19 low
+Code quality (3): 3 medium
+  ...
+
+Style and best practices (21): 12 medium, 9 low
+  These are style and best-practice suggestions: they do not point to a bug and do not fail the
+  audit. Apply them where they make the code clearer.
+  ...
 ```
 
-Code quality covers metrics and SOLID principles, performance, test quality, Python and YAML
-syntax errors and these static-analysis rules: docstrings, too many arguments, mutable default
-arguments, `open()` outside a `with`, exception handling (`except:`, `except Exception`,
-swallowing with `pass`), blocking calls in `async def`, global state and too many branches.
-Everything else (secrets, infrastructure, dependencies, vulnerabilities, headers, logs and the
-rest of the static analysis) is security. The category changes neither the severity nor the
-exit code.
+- **Style and best practices** covers docstrings, too many arguments, too many branches, an
+  `except Exception as e:` that reports the error (it hides nothing; narrowing the type is
+  advice) and the design heuristics `SOLID-SRP`, `SOLID-OCP`, `SOLID-DIP`, `SOLID-GUARD` and
+  `SOLID-DATA-CONTRACT`. A class with many methods or a deeply nested function can be perfectly
+  correct code.
+- **Code quality** covers code that can fail or misbehave: performance, test quality, Python and
+  YAML syntax errors, metrics errors, mutable default arguments, `open()` outside a `with`,
+  exception handling that hides or loses the error (`except:`, an `except Exception` that
+  discards it, swallowing with `pass`, a lost `__cause__`), blocking calls in `async def` and
+  global state.
+- Everything else (secrets, infrastructure, dependencies, vulnerabilities, headers, logs and the
+  rest of the static analysis) is **security**.
+
+The category changes neither the severity nor the exit code. The HTML report shows the same note
+above the findings table when there are style findings, and in SARIF their rules carry the
+`style` tag next to `maintainability`.
 
 ### Severities
 
@@ -324,12 +342,17 @@ Each stage has a status: `OK` (passed), `FAILED` (the stage has blocking finding
 
 - `N SAST findings (M high/critical) in X of Y files`, followed by
   `without Bandit (AST engine only; install the 'sast' extra)` when Bandit is not installed.
-- `N possible secrets/insecure settings in X of Y files (+N config)`: `+N config` counts the
-  configuration files added to the scan.
+- `N possible secrets/insecure settings in X of Y .py files + N config files`: the
+  configuration files are the ones added to the scan. `· N in local files ignored by git (not
+  failing)` counts the secrets in [local files](#secrets-in-local-files), which do not fail the
+  stage.
+- `N declared with ranges and no lock file, so a fresh install may differ`: the installed
+  packages were checked, but the declared dependencies use ranges (`>=`, `~=`) and there is no
+  lock file, so a container build or another machine may install other versions.
 - `not checked`: the vulnerability stage found nothing with an exact version to look up.
 
-Below the table, findings are grouped into `Security` and `Code quality`, each with its count by
-severity (`Security (6): 4 high, 2 medium`). With a baseline, the console also says how many
+Below the table, findings are grouped into `Security`, `Code quality` and `Style and best
+practices`, each with its count by severity (`Security (6): 4 high, 2 medium`). With a baseline, the console also says how many
 accepted findings were not counted and how many entries no longer match anything.
 
 ### Findings
@@ -378,8 +401,8 @@ Audit of my_project
   Static analysis                  FAILED   2 SAST findings (2 high/critical) in 2 of 2 files ·
                                             without Bandit (AST engine only; install the 'sast'
                                             extra)
-  Secrets                          FAILED   1 possible secrets/insecure settings in 2 of 2 files (+1
-                                            config)
+  Secrets                          FAILED   1 possible secrets/insecure settings in 2 of 2 .py
+                                            files + 1 config files
   Metrics and SOLID                OK       avg_cyclomatic=1.0 avg_cognitive=0.0 · 2 files · 0 SOLID
                                             findings
   OpenAPI documentation            OK       flask: 1 routes in 2 files
@@ -511,11 +534,14 @@ the JSON report.
 
 - Scans the analyzed `.py` files and the configuration files in the tree: `.env`, `.env.*` and
   the extensions `.env`, `.yml`, `.yaml`, `.json`, `.toml`, `.ini`, `.cfg`, `.conf`, `.sh` and
-  `.sql`. The summary shows how many configuration files were added (`(+1 config)`).
+  `.sql`. The summary shows how many configuration files were added (`+ 1 config files`).
 - Excludes its own reports (`pipeline.json`, `analyze.json`, `openapi.json`, `*.sarif`) and the
   file passed to `--baseline` or `--write-baseline`.
 - An unreadable file counts as `ERROR` (rule `SECRET-SCAN-ERROR`): it is never treated as clean.
-- Status `FAILED` when there is at least one secret or unreadable file, **even with `--no-fail`**.
+- A secret in a file that git ignores and has never committed is reported as `LOW` under
+  `SECRET-LOCAL` and does not fail the stage (see [Secrets in local files](#secrets-in-local-files)).
+- Status `FAILED` when there is at least one other secret or an unreadable file, **even with
+  `--no-fail`**.
 - Pattern details in [Secret detection](#secret-detection).
 
 **3. Metrics and SOLID** (`refactor_metrics`)
@@ -559,6 +585,10 @@ the JSON report.
 
 - Looks up dependencies with exact versions and the packages installed in the project's
   virtual environment in OSV. Details in [`vulns`](#vulns).
+- When the installed packages were checked but some declared dependencies use ranges, the
+  summary counts them, and says when there is no lock file (`poetry.lock`, `Pipfile.lock`,
+  `package-lock.json`, `uv.lock`, `pdm.lock` or `pylock.toml`): without one, a fresh install may
+  get versions other than the ones checked.
 - Possible statuses:
   - `OK`: there are no manifests or environments, or no blocking vulnerabilities.
   - `SKIPPED`: offline mode, OSV did not respond, or nothing can be checked (every
@@ -668,7 +698,8 @@ Security (1): 1 high
 Values are shown masked. If a secret was ever published, rotate it as well as deleting it.
 ```
 
-Returns `1` when it finds at least one secret or unreadable file.
+Returns `1` when it finds at least one secret or unreadable file. Secrets in
+[local files](#secrets-in-local-files) are listed as `LOW` and do not change the exit code.
 
 This command applies no baseline and excludes no file in the tree: if the project contains a
 baseline with accepted secrets, `secrets` may flag it (see
@@ -1585,7 +1616,7 @@ Rule in reports: `SAST-<LEVEL>` (for example `SAST-HIGH`).
 | `except Exception: pass` (or `...`)                                        | MEDIUM   | Calibrated: reliability, not security.              |
 | `except Exception:` that only returns `None` or an empty value (`{}`, `[]`, `""`, `dict()`...) | MEDIUM | The caller cannot tell the failure from a real empty result. Same topic as the SOLID rule, so it is reported once. |
 | `except Exception:` that discards the error                                | MEDIUM   | Not flagged if it re-raises (`raise`) or logs the traceback (`logger.exception`, `exc_info=True`), nor in test files. |
-| `except Exception as e:` that uses `e` (reports or stores it)              | LOW      | Common at a boundary: CLI, SDK, thread. Not flagged in test files. |
+| `except Exception as e:` that uses `e` (reports or stores it)              | LOW      | Common at a boundary: CLI, SDK, thread. Listed under [Style and best practices](#security-code-quality-and-style), with the SARIF rule `SAST-BROAD-EXCEPT-REPORTED`. Not flagged in test files. |
 | `hashlib.md5()` or `hashlib.sha1()` without `usedforsecurity=False`        | MEDIUM   | If it protects nothing (cache, checksums), pass `usedforsecurity=False`. |
 | `requests` or `httpx` without `timeout`                                    | MEDIUM   | Risk of hanging forever.                            |
 | `urllib.request.urlopen` without `timeout`                                 | MEDIUM   | The import is resolved: another library's `urlopen` does not count. |
@@ -1602,7 +1633,23 @@ Rule in reports: `SAST-<LEVEL>` (for example `SAST-HIGH`).
 Test files are `test_*.py`, `*_test.py` and `conftest.py`.
 
 **Bandit.** When installed, its findings are added with a `[bandit]` prefix and its own
-severity. See the [Bandit documentation](https://bandit.readthedocs.io) for its rule list.
+severity. See the [Bandit documentation](https://bandit.readthedocs.io) for its rule list. Some
+of its results are left out because they repeat another check or do not apply:
+
+- Importing `pickle`, `subprocess` or an XML parser (B403 to B409): Bandit checks every use of
+  them (B301, B602 to B607, B313 to B319), so the import warning only repeats those. Imports
+  with no such check (telnet, FTP, pycrypto...) are still reported.
+- Starting a process without a shell (B603 for `subprocess`, B606 for `os.exec*` and
+  `os.spawn*`) when the program is fixed in the code: a string literal or `sys.executable`,
+  also inside `str()` or `Path()`. When it comes from a variable (`[app_name]`, `cmd`) the
+  finding stays: that is where untrusted input could pick what runs.
+- A "hardcoded password" (B105 to B107) whose value is a description next to a credential-like
+  name, as in `"HASS_TOKEN": "Home Assistant (smart home)"`, with the same rule the
+  [secret detection](#secret-detection) uses. A password-like name keeps the finding, because a
+  passphrase has spaces.
+- In test files: `assert` (B101), sample passwords (B105 to B107), `/tmp` paths (B108),
+  `urlopen()` against a local server (B310), binding to `0.0.0.0` (B104) and running tools to set
+  up a scenario (B603, B606, B607).
 
 **Merging and calibration.** Bandit, the AST engine and the SOLID auditor sometimes detect the
 same thing on the same line. Those findings are grouped by topic (swallowed exceptions, broad
@@ -1614,8 +1661,8 @@ exceptions and MD5/SHA-1 become `MEDIUM` and `assert` becomes `LOW`; `eval`, `pi
 
 ### Secret detection
 
-Rule: `SECRET`. Every secret is `HIGH`. An unreadable file produces `SECRET-SCAN-ERROR` at level
-`ERROR`.
+Rule: `SECRET`. Every secret is `HIGH`, except in local files (below). An unreadable file
+produces `SECRET-SCAN-ERROR` at level `ERROR`.
 
 **Provider patterns** (virtually no false positives; applied to every file, tests included):
 
@@ -1661,13 +1708,33 @@ positives, generic patterns:
 In every case comment lines (`#`, `//`, `-- `, `;`, `/*`, `* `) are skipped and only one finding
 is reported per line, from the most specific pattern.
 
+#### Secrets in local files
+
+A local configuration file with real credentials (`config.yaml`, `.env`) that git ignores is a
+common and legitimate practice: the value never reaches the repository. When the project is a
+git repository, a secret is reported as `LOW` under the rule `SECRET-LOCAL`, and does not fail
+`pipeline` or `secrets`, when its file:
+
+- matches `.gitignore` (or another git exclude file),
+- is not tracked, and
+- has never been committed in any branch, tag or stash. A file that was committed and later
+  removed and ignored still has its value in the history, so it stays `HIGH`.
+
+The message adds that the value stays on that machine, and the advice to keep the file out of
+backups and shared folders or to read the value from an environment variable. Without git,
+outside a repository, or when git refuses to read it (a repository owned by another user, for
+example), every secret stays `HIGH`. Git runs with the repository's `core.fsmonitor` and hooks
+disabled, so an audited repository cannot get its own commands run. `SECRET-LOCAL` findings are
+not stored in a [baseline](#baseline): they never fail the analysis, and the baseline, which is
+meant to be committed, would copy fragments of them into the repository.
+
 ### Dockerfile
 
 Rule: `DOCKERFILE`.
 
 | Condition                                              | Severity | Line  |
 |--------------------------------------------------------|----------|-------|
-| The final stage has no `USER` with a non-root user     | HIGH     | 0     |
+| The final stage has no `USER` with a non-root user, and its `ENTRYPOINT`/`CMD` does not switch to one | HIGH | 0 |
 | `USER root` or `USER 0`                                | HIGH     | yes   |
 | `USER` without a user                                  | HIGH     | yes   |
 | `FROM` without an image                                | HIGH     | yes   |
@@ -1676,7 +1743,18 @@ Rule: `DOCKERFILE`.
 
 Instructions are read in any case (`from`, `User`), and a line that continues the one before it
 (`\` at the end) belongs to that instruction. The container runs the last stage: a `USER` in a
-build stage does not make it non-root, while `FROM <earlier stage>` keeps that stage's `USER`.
+build stage does not make it non-root, while `FROM <earlier stage>` keeps that stage's `USER`,
+`ENTRYPOINT` and `CMD`.
+
+An `ENTRYPOINT` (or a `CMD`, when there is no `ENTRYPOINT`) that starts by switching to a non-root
+user counts as a `USER`: `setpriv --reuid`, `gosu USER`, `su-exec USER`, `runuser -u USER`,
+`chpst -u USER` and `s6-setuidgid USER`, also behind `exec` or an init wrapper (`tini`,
+`dumb-init`, `catatonit`). The container then keeps root only until that switch, which is how it
+can hand a few capabilities (`NET_RAW`, `NET_ADMIN`) over to the unprivileged process, something a
+`USER` instruction cannot do. With an exec-form `ENTRYPOINT`, `CMD` is appended to it; a
+shell-form one ignores `CMD`, as Docker does. A user given as a variable (`gosu $APP_USER`)
+cannot be judged, so it does not count.
+
 `FROM scratch`, `FROM <earlier stage>` and images pinned by digest (`@sha256:...`) need no tag,
 and `--platform=...` is skipped. In `localhost:5000/app` the `:5000` is a registry port, not a
 tag, so the image is reported as unpinned. A `FROM` that uses a build argument (`FROM $BASE`,
@@ -1793,17 +1871,30 @@ Rule: `SOLID-<principle>`.
 |----------------------|--------------------------------------------------------------------|----------|
 | `SRP`                | Class with more than 10 methods                                    | MEDIUM   |
 | `OCP`                | Function with more than 12 `if/elif` branches (the ruff and pylint threshold) | MEDIUM |
-| `DIP`                | Direct instantiation of a class inside `__init__`                  | LOW      |
+| `DIP`                | Direct instantiation of a class inside `__init__`, other than a value type | LOW |
 | `GUARD`              | More than 3 levels of nesting                                      | MEDIUM   |
 | `STATE-SAFETY`       | Mutable default argument                                           | HIGH     |
 | `STATE-SAFETY`       | Use of `global`                                                    | MEDIUM   |
 | `EXCEPTION-HYGIENE`  | Bare `except:`                                                     | HIGH     |
-| `EXCEPTION-HYGIENE`  | `except` that only does `pass` or `...`                            | HIGH (MEDIUM in the pipeline) |
+| `EXCEPTION-HYGIENE`  | Broad catch (`except Exception` or `BaseException`) that only does `pass` or `...` | HIGH (MEDIUM in the pipeline) |
 | `EXCEPTION-HYGIENE`  | Broad catch that silently returns `None` or an empty value (`{}`, `[]`, `""`...) | HIGH (MEDIUM in the pipeline) |
 | `EXCEPTION-HYGIENE`  | `raise NewException()` inside `except` without `from exc`          | HIGH     |
 | `DATA-CONTRACT`      | `@dataclass` without `slots=True`                                  | LOW      |
 
-In the pipeline these findings do not change the exit code.
+In the pipeline these findings do not change the exit code. `SRP`, `OCP`, `DIP`, `GUARD` and
+`DATA-CONTRACT` are listed under [Style and best practices](#security-code-quality-and-style).
+
+`DIP` is not checked in test files, which build their fakes on purpose, and does not flag value
+types, which are data rather than collaborators worth injecting:
+builtins, exceptions, standard-library values (`Path`, `Lock`, `Decimal`...) and the project's
+own dataclasses, attrs classes, `NamedTuple`, `TypedDict`, `Enum` and pydantic models (also
+subclasses of these defined in the same module). Classes imported from other modules of the
+project are looked up in their source file: `from app.models import Summary` and
+`from ..events import Signal` both work, including with a `src/` layout.
+
+`pass` on a specific exception (`except ValueError: pass` before a fallback,
+`except KeyboardInterrupt: pass` at the exit) is a deliberate choice and is not flagged; only a
+broad catch hides failures nobody anticipated.
 
 ### Performance
 
@@ -1823,8 +1914,9 @@ severity in this table.
 
 `.pop(0)` and `.insert(0, ...)` outside a loop are not flagged, nor is prepending a path to
 `sys.path`. `re.compile` inside a loop is not flagged when the pattern changes on each iteration.
-`in` over a few constants (up to 8) or over values that change on each iteration is not flagged
-either.
+`in` over a literal of up to 8 elements is not flagged either, whatever it holds (constants,
+enum members such as `(State.HOME, State.GRACE)` or variables): its size is fixed, so it costs as
+much as a set lookup. Nor is `in` over values that change on each iteration.
 
 ### Test suite quality
 
@@ -1873,7 +1965,7 @@ Schema `agentes.pipeline.v1`. Top-level fields:
 | `files_scanned` | integer | `.py` files analyzed.                                             |
 | `files_skipped` | integer | Files left out by `--max-files`.                                  |
 | `findings`      | list    | Every finding (objects with `file`, `line`, `level`, `message`, `rule_id` and `category`). |
-| `findings_by_category` | object | How many findings there are in each category: `security` and `quality`. |
+| `findings_by_category` | object | How many findings there are in each category: `security`, `quality` and `style`. |
 | `inline_suppressed` | integer | Findings [silenced on their line](#silencing-a-finding-on-its-line). |
 | `baseline`      | object  | Only with `--baseline`: `file`, `suppressed` (accepted) and `unused` (entries that no longer appear). |
 | `artifacts`     | object  | Paths of `json`, `html` and `sarif`.                              |
@@ -1884,7 +1976,7 @@ Each stage has `name`, `status` (`ok`, `fail` or `skipped`), `summary` and
 | Stage               | Extra fields                                                                    |
 |---------------------|---------------------------------------------------------------------------------|
 | `quality_sast`      | `files_scanned`, `files_total`, `files_skipped`, `engine` (`"bandit+ast"` or `"ast"`). |
-| `defensive_secrets` | `scan_errors`, `extra_config_files`, `files_scanned`, `files_total`, `files_skipped`. |
+| `defensive_secrets` | `scan_errors`, `local_secrets` (secrets in [local files](#secrets-in-local-files), which do not fail the stage), `extra_config_files`, `files_scanned`, `files_total`, `files_skipped`. |
 | `refactor_metrics`  | `files_analyzed`, `metrics` (lines, comments, functions, average complexities), `recommendations`, `errors`. |
 | `documentation`     | `files_analyzed`, `frameworks`, `errors`.                                       |
 | `infra_and_deps`    | `files_scanned`.                                                                |
@@ -1910,7 +2002,8 @@ separators, and line; `1` when the finding has no line). Severity mapping:
 | `MEDIUM`                        | `warning`   |
 | `LOW`                         | `note`      |
 
-Each rule carries the `security` or `maintainability` tag in `properties.tags`. Security rules
+Each rule carries the `security` or `maintainability` tag in `properties.tags`, and style rules
+also carry `style`. Security rules
 also carry `security-severity` (9.5 critical, 8.0 high, 5.5 medium, 2.0 low), which is what
 GitHub Code Scanning uses to classify them as security alerts and rate them.
 
@@ -1920,7 +2013,8 @@ format directly.
 ### `pipeline.html`
 
 A self-contained page (no external resources) with the stage table and the findings table
-(file, line, level, type, rule and message). All content coming from the analyzed project is escaped.
+(file, line, level, category, rule and message). When there are style findings, a note above the
+table says they are suggestions that do not fail the audit. All content coming from the analyzed project is escaped.
 
 ### `--json` output of each command
 
@@ -1963,8 +2057,8 @@ The 2 medium or low findings are not stored, because they never fail the pipelin
 Review the file before committing it: everything it lists will stop failing the analysis.
 ```
 
-Only findings that would fail the analysis are saved: blocking findings and every secret. Medium
-and low findings are not needed.
+Only findings that would fail the analysis are saved: blocking findings and every secret except
+those in [local files](#secrets-in-local-files). Medium and low findings are not needed.
 
 ### Using it
 
@@ -2042,7 +2136,8 @@ except Exception:  # agentes: ignore - SDK boundary, every error is reported
   `mutable-default`, `blocking-async`, `weak-hash`, `dynamic-exec`, `shell`, `pickle`,
   `yaml-load`, `assert`, `sql`, `docstring`, `too-many-args`, `open-without-with`, `toctou`,
   `path-traversal`, `no-timeout`, `tls-verify`, `jinja`, `insecure-random`, `hardcoded-secret`,
-  `global-state` and `too-many-branches`.
+  `global-state`, `too-many-branches` and `broad-except-reported` (an `except Exception` that
+  reports the error; `broad-except` silences it too).
 
 ruff/flake8 and Bandit comments are honoured too when their code matches one of the rules, so the
 same justification does not have to be written twice:

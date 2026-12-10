@@ -237,6 +237,22 @@ def _osv_pillow(deps, timeout=15.0):
     return out
 
 
+def test_stage_summary_mentions_ranges_and_a_missing_lock_file(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["Pillow>=10", "requests~=2.32"]\n', encoding="utf-8")
+    _venv(tmp_path, [("pillow", "12.3.0"), ("requests", "2.32.3")])
+    monkeypatch.setattr(vulns, "query_osv", lambda deps, timeout=15.0: {d.key: [] for d in deps})
+
+    stage, _ = dependency_vulnerability_stage(str(tmp_path), check=True)
+    assert stage["dependencies_unpinned"] == 2
+    assert "2 declared with ranges and no lock file, so a fresh install may differ" in stage["summary"]
+
+    # With a lock file the ranges are still counted, but a fresh install is reproducible.
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    stage, _ = dependency_vulnerability_stage(str(tmp_path), check=True)
+    assert "2 declared with ranges" in stage["summary"] and "no lock file" not in stage["summary"]
+
+
 def test_constraint_that_blocks_the_fix_and_installed_version(tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = ["Pillow>=10,<13"]\n', encoding="utf-8")
     env = _venv(tmp_path, [("pillow", "12.3.0")])

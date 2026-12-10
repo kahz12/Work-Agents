@@ -22,13 +22,15 @@ Code Scanning muestra de forma nativa.
   hallazgos que varios motores detectan en la misma línea se funden en uno.
 - **Secretos** en código y configuración: claves de AWS, GitHub, Slack, Stripe, Google, OpenAI,
   Anthropic y otros proveedores, claves privadas PEM, JWT y credenciales dentro de URL. Los
-  valores siempre se muestran enmascarados.
+  valores siempre se muestran enmascarados. Un secreto en un archivo local que git ignora y
+  nunca ha commiteado se informa sin hacer fallar la auditoría.
 - **Vulnerabilidades conocidas** en dependencias, consultadas en [OSV](https://osv.dev),
   incluidos los paquetes instalados en el entorno virtual del proyecto.
 - **Infraestructura**: Dockerfiles, unidades systemd, manifiestos de Kubernetes, archivos `.env`,
   logs y cabeceras HTTP de seguridad.
 - **Mantenibilidad**: complejidad ciclomática y cognitiva, heurísticas SOLID y antipatrones de
-  rendimiento.
+  rendimiento. Las sugerencias de estilo y buenas prácticas se listan aparte, para no confundirlas
+  con errores.
 - **Generadores**: Docker Compose, Helm, Kubernetes, Dockerfile, systemd, Nginx, Caddy, GitHub
   Actions, GitLab CI, OpenAPI, Swagger UI, manuales en Markdown, diagramas Mermaid y suites de
   tests.

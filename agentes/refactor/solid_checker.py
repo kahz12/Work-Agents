@@ -1,9 +1,12 @@
 import ast
 import builtins
-from typing import List, Optional, Tuple, Union
+import os
+from functools import lru_cache
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from ..common.handlers import silent_return
 from ..common.imports import ImportMap
+from ..common.sources import is_test_file
 
 _BUILTIN_NAMES = frozenset(dir(builtins))
 
@@ -24,6 +27,120 @@ _STDLIB_VALUE_TYPES = frozenset({
 })
 
 _EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
+
+# Base classes of value types: building one in __init__ creates data, not a collaborator.
+_VALUE_BASES = frozenset({
+    "NamedTuple", "TypedDict", "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "BaseModel",
+})
+# Class decorators of value types: @dataclass, and attrs' @define/@frozen/@mutable, which
+# also go by attr.s and attr.attrs.
+_VALUE_DECORATORS = frozenset({"dataclass", "define", "frozen", "mutable"})
+_ATTRS_MODULES = frozenset({"attr", "attrs"})
+# How many parent directories are searched for the package of an absolute import
+# (src/pkg/sub/module.py importing pkg.models needs three).
+_MAX_PACKAGE_DEPTH = 8
+
+
+def _last_name(node: ast.AST) -> str:
+    """`Enum` for Enum or enum.Enum: the name a class or decorator is known by."""
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _is_value_decorator(dec: ast.AST) -> bool:
+    func = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in _ATTRS_MODULES:
+        return True
+    return _last_name(func) in _VALUE_DECORATORS
+
+
+def _value_classes(tree: ast.AST) -> Set[str]:
+    """
+    Names of the module-level classes that are value types: decorated as one, or derived from
+    a value base (NamedTuple, Enum, BaseModel...) or from another value class of the module.
+    """
+    body = tree.body if isinstance(tree, ast.Module) else []
+    classes = [n for n in body if isinstance(n, ast.ClassDef)]
+    found = {n.name for n in classes if any(_is_value_decorator(d) for d in n.decorator_list)}
+    bases = set(_VALUE_BASES)
+    changed = True
+    while changed:
+        changed = False
+        for node in classes:
+            if node.name not in found and any(_last_name(b) in bases for b in node.bases):
+                found.add(node.name)
+                bases.add(node.name)
+                changed = True
+    return found
+
+
+@lru_cache(maxsize=256)
+def _value_classes_in_file(path: str, mtime_ns: int, size: int) -> FrozenSet[str]:
+    """
+    Value classes defined in a project module. mtime_ns and size keep the cache honest when the
+    file changes: file times have a resolution of a few milliseconds, so two quick writes can
+    share one.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return frozenset(_value_classes(ast.parse(fh.read(), filename=path)))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+        return frozenset()
+
+
+def _module_file(base: str, module: str) -> Optional[str]:
+    """base/a/b.py or base/a/b/__init__.py for module 'a.b'; None when neither exists."""
+    stem = os.path.join(base, *module.split(".")) if module else base
+    for candidate in (stem + ".py", os.path.join(stem, "__init__.py")):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _find_module(filename: str, module: str, level: int) -> Optional[str]:
+    """
+    Source file of an import made from filename: relative ones from the importing package,
+    absolute ones from the nearest parent directory that contains the package. Modules outside
+    the project (installed packages, the standard library) are not found, and that is fine:
+    their classes are judged by name alone.
+    """
+    here = os.path.dirname(os.path.abspath(filename))
+    if level:
+        base = here
+        for _ in range(level - 1):
+            base = os.path.dirname(base)
+        return _module_file(base, module)
+    base = here
+    for _ in range(_MAX_PACKAGE_DEPTH):
+        found = _module_file(base, module)
+        if found:
+            return found
+        parent = os.path.dirname(base)
+        if parent == base:
+            break
+        base = parent
+    return None
+
+
+def _imported_value_classes(tree: ast.AST, filename: str) -> Set[str]:
+    """Local names of the value classes this module imports from other modules of the project."""
+    names: Set[str] = set()
+    sources: Dict[Tuple[str, int], List[ast.alias]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or node.level):
+            sources.setdefault((node.module or "", node.level), []).extend(node.names)
+    for (module, level), aliases in sources.items():
+        path = _find_module(filename, module, level)
+        if path is None:
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        classes = _value_classes_in_file(path, st.st_mtime_ns, st.st_size)
+        names.update(a.asname or a.name for a in aliases if a.name in classes)
+    return names
 
 _CONTROL_FLOW_TYPES = tuple(
     t for t in (
@@ -129,9 +246,11 @@ class SOLIDAuditor(ast.NodeVisitor):
         self.filename: str = filename
         self.findings: List[Tuple[int, str, str, str]] = []
         self._imports = ImportMap("")
+        self._value_types: Set[str] = set()
 
     def visit_Module(self, node: ast.Module) -> None:
         self._imports = ImportMap.from_tree(node)
+        self._value_types = _value_classes(node) | _imported_value_classes(node, self.filename)
         self.generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -146,8 +265,9 @@ class SOLIDAuditor(ast.NodeVisitor):
             ))
 
         # Dependency inversion (DIP): collaborators built inside the constructor cannot be swapped out.
+        # A test builds its fakes and fixtures on purpose, and nothing ever injects into a test.
         init_func = next((m for m in methods if m.name == "__init__"), None)
-        if init_func:
+        if init_func and not is_test_file(self.filename):
             self._audit_init_dip(init_func)
 
         # Dataclasses should use slots=True (or __slots__) to avoid a per-instance __dict__.
@@ -179,13 +299,16 @@ class SOLIDAuditor(ast.NodeVisitor):
 
     def _is_ignored_di_name(self, name: str) -> bool:
         """
-        Names whose direct instantiation is fine: anything not CamelCase, builtins, exceptions
-        and standard-library value types (Path, Lock, Decimal...), which are values rather than
+        Names whose direct instantiation is fine: anything not CamelCase, builtins, exceptions,
+        standard-library value types (Path, Lock, Decimal...) and the project's own value types
+        (dataclasses, NamedTuple, Enum, pydantic models), which are values rather than
         collaborators worth injecting.
         """
         if not name or not name[0].isupper():
             return True
         if name in _BUILTIN_NAMES or name in _STDLIB_VALUE_TYPES or name.endswith(_EXCEPTION_SUFFIXES):
+            return True
+        if name in self._value_types:
             return True
         origin_mod = self._imports.names.get(name, "").split(".")[0]
         return origin_mod in _STDLIB_VALUE_MODULES
@@ -302,8 +425,10 @@ class SOLIDAuditor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
-        # Exception hygiene: no empty handlers, no silent `return None` (or `return {}`...), no
-        # lost __cause__.
+        # Exception hygiene: no empty broad handlers, no silent `return None` (or `return {}`...),
+        # no lost __cause__. Passing on a specific exception (`except ValueError: pass` before a
+        # fallback, `except KeyboardInterrupt: pass` at the exit) is a deliberate choice: only a
+        # broad catch hides failures nobody anticipated.
         is_broad = _is_broad_exception_type(node.type)
         returned = silent_return(node.body) if is_broad else None
         if node.type is None:
@@ -314,7 +439,7 @@ class SOLIDAuditor(ast.NodeVisitor):
                 "A bare 'except:' clause catches BaseException, including SystemExit and KeyboardInterrupt. "
                 "Catch specific exceptions and log or propagate the failure.",
             ))
-        elif len(node.body) == 1:
+        elif is_broad and len(node.body) == 1:
             stmt = node.body[0]
             if isinstance(stmt, ast.Pass) or (
                 isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis

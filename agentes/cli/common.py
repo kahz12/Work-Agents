@@ -4,6 +4,7 @@ Constants, error handling and path/output helpers shared by the CLI commands.
 from __future__ import annotations
 
 import os
+import textwrap
 from contextvars import ContextVar, Token
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
 
@@ -175,25 +176,30 @@ def emit_json(data: Any) -> None:
 def show_findings(findings: Sequence[FindingLike], limit: int, empty: str = "No findings.", *,
                   security_checked: bool = False) -> None:
     """
-    Print the visible findings split into security and code quality, so a security risk is not
-    buried among missing docstrings, or a success message when there are none. The limit applies
-    to each section separately. security_checked means the command looks for security problems:
-    when it found none, that is stated explicitly.
+    Print the visible findings split into security, code quality and style, so a security risk
+    is not buried among missing docstrings, or a success message when there are none. Style
+    findings come last, introduced by a note saying they are suggestions that never fail. The
+    limit applies to each section separately. security_checked means the command looks for
+    security problems: when it found none, that is stated explicitly.
     """
-    from ..common.rules import CATEGORY_LABELS, QUALITY, SECURITY, category
+    from ..common.rules import CATEGORIES, CATEGORY_LABELS, SECURITY, STYLE, STYLE_NOTE, category
 
     shown = visible(findings)
     if not shown:
         ui.ok(empty)
         return
-    groups = {SECURITY: [f for f in shown if category(f) == SECURITY], QUALITY: [f for f in shown if category(f) == QUALITY]}
+    groups: Dict[str, List[Finding]] = {key: [] for key in CATEGORIES}
+    for f in shown:
+        groups[category(f)].append(f)
     if security_checked and not groups[SECURITY]:
         ui.out()
         ui.ok("No security findings.")
-    for key in (SECURITY, QUALITY):
+    for key in CATEGORIES:
         group = groups[key]
         if group:
             ui.section(f"{CATEGORY_LABELS[key]} ({len(group)}): {describe_counts(count_by_level(group))}")
+            if key == STYLE:
+                ui.hint(textwrap.fill(STYLE_NOTE, width=ui.width, initial_indent="  ", subsequent_indent="  "))
             ui.findings(group, limit=limit)
 
 
