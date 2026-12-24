@@ -76,6 +76,8 @@ def _norm(ecosystem: str, name: str) -> str:
 
 # A constraint declared on a package: (normalised name, specifier, file).
 Constraint = Tuple[str, str, str]
+# A package whatever its version: (ecosystem, normalised name).
+Package = Tuple[str, str]
 
 
 def _parse_requirement(text: str) -> Optional[Requirement]:
@@ -142,28 +144,29 @@ def _pyproject(path: str) -> "ManifestData":
         if re.fullmatch(r"=?=?\s*\d[\w.+-]*", version.strip()):
             data.deps.append(Dependency("PyPI", name, version.strip().lstrip("="), path))
         else:
-            data.unpinned += 1
+            data.ranged.append(("PyPI", _norm("PyPI", name)))
     return data
 
 
 _EXACT_NPM = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
-def _package_json(path: str) -> Tuple[List[Dependency], int]:
+def _package_json(path: str) -> Tuple[List[Dependency], List[Package]]:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
-    deps, unpinned = [], 0
+    deps: List[Dependency] = []
+    ranged: List[Package] = []
     for section in ("dependencies", "devDependencies"):
         for name, spec in (data.get(section) or {}).items():
             spec = str(spec).lstrip("=v")
             if _EXACT_NPM.match(spec):
                 deps.append(Dependency("npm", name, spec, path))
             else:
-                unpinned += 1
-    return deps, unpinned
+                ranged.append(("npm", _norm("npm", name)))
+    return deps, ranged
 
 
-def _package_lock(path: str) -> Tuple[List[Dependency], int]:
+def _package_lock(path: str) -> Tuple[List[Dependency], List[Package]]:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     deps: Dict[Tuple[str, str], Dependency] = {}
@@ -179,19 +182,19 @@ def _package_lock(path: str) -> Tuple[List[Dependency], int]:
             if isinstance(info, dict) and info.get("version"):
                 deps[(name, info["version"])] = Dependency("npm", name, info["version"], path)
                 stack.extend((info.get("dependencies") or {}).items())
-    return list(deps.values()), 0
+    return list(deps.values()), []
 
 
 _POETRY_PKG = re.compile(r'^\[\[package\]\]\s*\nname\s*=\s*"([^"]+)"\s*\nversion\s*=\s*"([^"]+)"', re.M)
 
 
-def _poetry_lock(path: str) -> Tuple[List[Dependency], int]:
+def _poetry_lock(path: str) -> Tuple[List[Dependency], List[Package]]:
     with open(path, "r", encoding="utf-8") as fh:
         text = fh.read()
-    return [Dependency("PyPI", n, v, path) for n, v in _POETRY_PKG.findall(text)], 0
+    return [Dependency("PyPI", n, v, path) for n, v in _POETRY_PKG.findall(text)], []
 
 
-def _pipfile_lock(path: str) -> Tuple[List[Dependency], int]:
+def _pipfile_lock(path: str) -> Tuple[List[Dependency], List[Package]]:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     deps = []
@@ -200,31 +203,35 @@ def _pipfile_lock(path: str) -> Tuple[List[Dependency], int]:
             version = str((info or {}).get("version", ""))
             if version.startswith("=="):
                 deps.append(Dependency("PyPI", name, version[2:], path))
-    return deps, 0
+    return deps, []
 
 
 @dataclass
 class ManifestData:
     deps: List["Dependency"] = field(default_factory=list)
-    unpinned: int = 0
+    ranged: List[Package] = field(default_factory=list)   # declared without an exact version
     constraints: List[Constraint] = field(default_factory=list)
+
+    @property
+    def unpinned(self) -> int:
+        return len(self.ranged)
 
     def add(self, req: Requirement, path: str, line: int) -> None:
         pinned = _exact_pin(req)
         if pinned:
             self.deps.append(Dependency("PyPI", req.name, pinned, path, line))
         else:
-            self.unpinned += 1
+            self.ranged.append(("PyPI", canonicalize_name(req.name)))
         # An exact pin is not a constraint that "blocks" the fix: the advice there is simply to
         # bump it. Only ranges count, since they can exclude the fixed version (`<13`).
         if str(req.specifier) and not pinned:
             self.constraints.append((canonicalize_name(req.name), str(req.specifier), path))
 
 
-def _wrap(reader: Callable[[str], Tuple[List["Dependency"], int]]) -> Callable[[str], ManifestData]:
+def _wrap(reader: Callable[[str], Tuple[List["Dependency"], List[Package]]]) -> Callable[[str], ManifestData]:
     def read(path: str) -> ManifestData:
-        deps, unpinned = reader(path)
-        return ManifestData(deps, unpinned)
+        deps, ranged = reader(path)
+        return ManifestData(deps, ranged)
     return read
 
 
@@ -417,6 +424,7 @@ class VulnScan:
     manifests: List[str]
     checked: int        # dependencies with an exact version that were queried (manifests + environments)
     unpinned: int       # declared dependencies without an exact version
+    unresolved: int = 0  # those of them that no environment or lock file gives a version of: not checked
     error: Optional[str] = None
     environments: List[str] = field(default_factory=list)
     installed: int = 0  # packages read from the installed environments
@@ -436,7 +444,7 @@ def scan(manifests: Sequence[str], *, environments: Sequence[str] = (), timeout:
     """
     deps: List[Dependency] = []
     constraints: List[Constraint] = []
-    unpinned = 0
+    ranged: List[Package] = []
     errors: List[Tuple[str, str]] = []
     for path in manifests:
         try:
@@ -445,7 +453,7 @@ def scan(manifests: Sequence[str], *, environments: Sequence[str] = (), timeout:
             errors.append((path, str(exc)))
             continue
         deps.extend(data.deps)
-        unpinned += data.unpinned
+        ranged.extend(data.ranged)
         constraints.extend(data.constraints)
     installed = 0
     for env in environments:
@@ -456,10 +464,12 @@ def scan(manifests: Sequence[str], *, environments: Sequence[str] = (), timeout:
             continue
         installed += len(found)
         deps.extend(found)
+    known = {(d.ecosystem, _norm(d.ecosystem, d.name)) for d in deps}
+    unresolved = sum(1 for package in ranged if package not in known)
     try:
         results = query_osv(deps, timeout=timeout)
     except VulnDBUnavailable as exc:
-        return VulnScan([], list(manifests), 0, unpinned, error=str(exc), environments=list(environments))
+        return VulnScan([], list(manifests), 0, len(ranged), unresolved, error=str(exc), environments=list(environments))
     findings = to_findings(deps, results, constraints, root)
     blocked: List[Tuple[str, str, str, str]] = []
     for dep in deps:
@@ -475,6 +485,6 @@ def scan(manifests: Sequence[str], *, environments: Sequence[str] = (), timeout:
         if key not in worst or Version(fixed) > Version(worst[key]):
             worst[key] = fixed
     findings.extend(Finding(path, 0, "ERROR", f"Could not read: {msg}", "VULN-READ-ERROR") for path, msg in errors)
-    return VulnScan(findings, list(manifests), len({d.key for d in deps}), unpinned,
+    return VulnScan(findings, list(manifests), len({d.key for d in deps}), len(ranged), unresolved,
                     environments=list(environments), installed=installed,
                     blocked_fixes=[(n, s, f, v) for (n, s, f), v in worst.items()])

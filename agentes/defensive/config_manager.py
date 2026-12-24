@@ -3,10 +3,12 @@ import io
 import os
 import re
 import tokenize
-from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from ..common.secret_values import (
+    distinctive_part,
     is_auth_credential,
+    is_ordinary_name,
     is_token_like,
     looks_fabricated,
     looks_like_prose,
@@ -210,12 +212,22 @@ class ConfigManager:
         return name in (".env", ".envrc") or name.startswith(".env.") or name.endswith(".env")
 
     @staticmethod
-    def _match_secret_line(line: str, *, is_test_file: bool, is_python_code: bool = False,
-                           in_docstring: bool = False,
-                           annotation_cols: AbstractSet[int] = frozenset(),
-                           is_env_file: bool = False) -> Optional[Tuple[str, str]]:
+    def _match_secret_line(line: str, **context: Any) -> Optional[Tuple[str, str]]:
         """
-        Look for a secret in one line and return (description, masked line), or None.
+        Look for a secret in one line and return (description, masked line), or None. The
+        context is that of _secret_matches.
+        """
+        for desc, match, is_generic in ConfigManager._secret_matches(line, **context):
+            return desc, ConfigManager._redact_line(line, match, is_generic)
+        return None
+
+    @staticmethod
+    def _secret_matches(line: str, *, is_test_file: bool, is_python_code: bool = False,
+                        in_docstring: bool = False,
+                        annotation_cols: AbstractSet[int] = frozenset(),
+                        is_env_file: bool = False) -> Iterator[Tuple[str, re.Match, bool]]:
+        """
+        The secrets in one line, most specific pattern first: (description, match, is_generic).
 
         Provider-specific matches count even inside comments and docstrings. In test files they
         are skipped only when the token was typed by hand (looks_fabricated): tests exercise
@@ -244,12 +256,11 @@ class ConfigManager:
                         continue
                 elif is_test_file and looks_fabricated(match.group(0)):
                     continue
-                return desc, ConfigManager._redact_line(line, match, is_generic)
+                yield desc, match, is_generic
         if is_env_file and not (is_comment or is_test_file):
             env_match = ConfigManager._ENV_ASSIGNMENT_RE.match(line)
             if env_match and not ConfigManager._is_cleared_generic(line, env_match, is_python_code=False):
-                return "Possible embedded secret", ConfigManager._redact_line(line, env_match, True)
-        return None
+                yield "Possible embedded secret", env_match, True
 
     @staticmethod
     def _is_cleared_generic(line: str, match: re.Match, *, is_python_code: bool,
@@ -410,6 +421,34 @@ class ConfigManager:
     _MAX_PARSED_SOURCE_BYTES = 5 * 1024 * 1024
 
     @staticmethod
+    def _lines_with_context(filepath: str) -> Iterator[Tuple[int, str, Dict[str, Any]]]:
+        """Each line of a file with its number and the context _secret_matches needs. Raises OSError."""
+        is_test_file = is_test_path(filepath)
+        is_env_file = ConfigManager._is_env_file(filepath)
+        is_python = filepath.lower().endswith(".py")
+        # utf-8-sig drops a leading byte order mark (Windows editors write one), which
+        # would otherwise stop the tokenizer and the parser on line 1.
+        with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
+            docstrings: Set[int] = set()
+            in_string: Set[int] = set()
+            annotations: Dict[int, Set[int]] = {}
+            lines: Iterable[str] = f
+            if is_python and os.fstat(f.fileno()).st_size <= ConfigManager._MAX_PARSED_SOURCE_BYTES:
+                text = f.read()
+                docstrings, in_string = ConfigManager._python_string_lines(text)
+                annotations = ConfigManager._string_annotations(text)
+                # StringIO splits on '\n' only, like iterating the file does:
+                # str.splitlines() would also split on form feeds and U+2028 and shift
+                # every line number after them.
+                lines = io.StringIO(text)
+            for idx, line in enumerate(lines, 1):
+                yield idx, line, {
+                    "is_test_file": is_test_file, "is_python_code": is_python and idx not in in_string,
+                    "in_docstring": idx in docstrings, "annotation_cols": annotations.get(idx, frozenset()),
+                    "is_env_file": is_env_file,
+                }
+
+    @staticmethod
     def scan_file_for_secrets(filepath: str) -> List[Tuple[int, str, str]]:
         """
         Scan a file for embedded keys and credentials.
@@ -417,34 +456,12 @@ class ConfigManager:
         that could not be read.
         """
         findings: List[Tuple[int, str, str]] = []
-        is_test_file = is_test_path(filepath)
-        is_env_file = ConfigManager._is_env_file(filepath)
-        is_python = filepath.lower().endswith(".py")
         try:
-            # utf-8-sig drops a leading byte order mark (Windows editors write one), which
-            # would otherwise stop the tokenizer and the parser on line 1.
-            with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
-                docstrings: Set[int] = set()
-                in_string: Set[int] = set()
-                annotations: Dict[int, Set[int]] = {}
-                lines: Iterable[str] = f
-                if is_python and os.fstat(f.fileno()).st_size <= ConfigManager._MAX_PARSED_SOURCE_BYTES:
-                    text = f.read()
-                    docstrings, in_string = ConfigManager._python_string_lines(text)
-                    annotations = ConfigManager._string_annotations(text)
-                    # StringIO splits on '\n' only, like iterating the file does:
-                    # str.splitlines() would also split on form feeds and U+2028 and shift
-                    # every line number after them.
-                    lines = io.StringIO(text)
-                for idx, line in enumerate(lines, 1):
-                    hit = ConfigManager._match_secret_line(
-                        line, is_test_file=is_test_file,
-                        is_python_code=is_python and idx not in in_string,
-                        in_docstring=idx in docstrings,
-                        annotation_cols=annotations.get(idx, frozenset()), is_env_file=is_env_file)
-                    if hit is not None:
-                        desc, masked_line = hit
-                        findings.append((idx, desc, masked_line))
+            for idx, line, context in ConfigManager._lines_with_context(filepath):
+                hit = ConfigManager._match_secret_line(line, **context)
+                if hit is not None:
+                    desc, masked_line = hit
+                    findings.append((idx, desc, masked_line))
         except FileNotFoundError:
             return [(0, "Read error", f"File '{filepath}' does not exist.")]
         except OSError as exc:
@@ -453,6 +470,70 @@ class ConfigManager:
             findings.append((0, "Read error", str(exc)))
 
         return findings
+
+    # More lines than the longest private key in use needs (RSA 16384 takes about 200).
+    _PEM_MAX_LINES = 400
+
+    @staticmethod
+    def secret_values(filepath: str) -> Dict[int, Set[str]]:
+        """
+        The values behind the findings of scan_file_for_secrets, unmasked and by line, to look
+        for them elsewhere: they must never be printed or stored. Every secret of a line is
+        included, although only one is reported. A line whose value cannot be told is left out.
+        """
+        found: Dict[int, Set[str]] = {}
+        key_line = 0             # where the private key being read starts, 0 outside of one
+        key_text: List[str] = []
+
+        def close_key() -> None:
+            body = distinctive_part("".join(key_text))
+            if body:
+                found.setdefault(key_line, set()).add(body)
+
+        try:
+            for idx, line, context in ConfigManager._lines_with_context(filepath):
+                if key_line:
+                    key_text.append(line)
+                for _, match, is_generic in ConfigManager._secret_matches(line, **context):
+                    if "-----BEGIN" in match.group(0):
+                        if key_line:
+                            close_key()
+                        key_line, key_text = idx, [line[match.start():]]
+                    elif is_generic:
+                        found.setdefault(idx, set()).add(match.group(2))
+                    else:
+                        # The last word: some patterns include the name ('Authorization: "Bearer ...').
+                        found.setdefault(idx, set()).add(re.split(r"[\s\"']+", match.group(0).strip("\"'"))[-1])
+                if key_line and ("-----END" in key_text[-1] or len(key_text) >= ConfigManager._PEM_MAX_LINES):
+                    close_key()
+                    key_line = 0
+        except OSError:
+            return {}
+        if key_line:
+            close_key()
+        return found
+
+    # What precedes a value given to a secret-looking name: 'DB_PASSWORD: "', 'token='.
+    _SECRET_NAME_BEFORE_RE = re.compile(r'(?i)' + _SECRET_KEY_NAMES + r'["\']?\s*[:=]\s*["\']?$')
+    _NAME_CONTEXT_BYTES = 100
+
+    @staticmethod
+    def shows_secret(content: bytes, value: str) -> bool:
+        """
+        Whether some content reveals a secret value. Any occurrence does, unless the value is
+        also an everyday name ('postgres'): then only where it is given to a secret-looking name.
+        """
+        raw = value.encode("utf-8")
+        at = content.find(raw)
+        if at < 0 or not is_ordinary_name(value):
+            return at >= 0
+        while at >= 0:
+            before = content[max(0, at - ConfigManager._NAME_CONTEXT_BYTES):at].decode("utf-8", errors="ignore")
+            after = content[at + len(raw):at + len(raw) + 1]
+            if not (after.isalnum() or after in (b"_", b"-")) and ConfigManager._SECRET_NAME_BEFORE_RE.search(before):
+                return True
+            at = content.find(raw, at + len(raw))
+        return False
 
     # Comment prefixes of the supported source and configuration formats (.py, .sh, .yml,
     # .ini, .sql, .js, .c). '--' must be followed by whitespace so that PEM armour lines

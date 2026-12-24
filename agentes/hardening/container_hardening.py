@@ -1,3 +1,4 @@
+import getopt
 import json
 import os
 import re
@@ -10,22 +11,51 @@ _INIT_WRAPPERS = frozenset({"tini", "tini-static", "dumb-init", "catatonit"})
 _POSITIONAL_DROPPERS = frozenset({"gosu", "su-exec", "s6-setuidgid"})
 
 
-def _exec_argv(text: str) -> Optional[List[str]]:
+# Tools that take the user in an option: their short options, as getopt spells them, their long
+# ones, and those that name the user.
+_OPTION_DROPPERS: Dict[str, Tuple[str, Tuple[str, ...], Tuple[str, ...]]] = {
+    "setpriv": ("dhV", (
+        "ambient-caps=", "apparmor-profile=", "bounding-set=", "clear-groups", "dump", "egid=", "euid=", "groups=",
+        "help", "inh-caps=", "init-groups", "keep-groups", "landlock-access=", "landlock-rule=", "list-caps", "nnp",
+        "no-new-privs", "pdeathsig=", "ptracer=", "regid=", "reset-env", "reuid=", "rgid=", "ruid=",
+        "seccomp-filter=", "securebits=", "selinux-label=", "version",
+    ), ("--reuid",)),
+    "runuser": ("c:fg:G:hlmpPTs:u:Vw:", (
+        "command=", "fast", "group=", "help", "login", "no-pty", "preserve-environment", "pty", "session-command=",
+        "shell=", "supp-group=", "user=", "version", "whitelist-environment=",
+    ), ("-u", "--user")),
+    "chpst": ("u:U:b:e:/:C:n:l:L:m:d:o:p:f:c:r:t:vVP012", (), ("-u",)),
+}
+
+
+def _shell_commands(text: str) -> List[List[str]]:
+    """The commands of a shell line, split at '&&', '||', ';', '|' and '&'. Raises ValueError if it is malformed."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    commands: List[List[str]] = [[]]
+    for token in lexer:
+        # A run of operator characters. In a redirection ('2>&1', '&> file') the '&' ends nothing.
+        if set(token) <= set("();<>|&") and set(token) & set(";|&") and not set(token) & set("<>"):
+            commands.append([])
+        else:
+            commands[-1].append(token)
+    return [command for command in commands if command]
+
+
+def _commands(text: str) -> List[List[str]]:
     """
-    The argument list of a CMD or ENTRYPOINT: the JSON array of the exec form, or the shell
-    form split as the shell would. None when it cannot be read.
+    The argument lists of what a CMD or ENTRYPOINT runs: the JSON array of the exec form, or
+    every command of the shell form. Empty when it cannot be read.
     """
     text = text.strip()
-    if text.startswith("["):
-        try:
-            argv = json.loads(text)
-        except ValueError:
-            return None
-        return [str(a) for a in argv] if isinstance(argv, list) else None
     try:
-        return shlex.split(text)
+        if not text.startswith("["):
+            return _shell_commands(text)
+        argv = json.loads(text)
     except ValueError:
-        return None
+        return []
+    return [[str(a) for a in argv]] if isinstance(argv, list) and argv else []
 
 
 def _is_unprivileged(user: str) -> bool:
@@ -34,17 +64,19 @@ def _is_unprivileged(user: str) -> bool:
     return bool(name) and "$" not in name and name not in ("root", "0")
 
 
-def _option_value(argv: List[str], names: Tuple[str, ...]) -> Optional[str]:
-    """Value of the first of the options in names, written '--opt=value' or '--opt value'."""
-    for i, arg in enumerate(argv):
-        if arg == "--":
-            return None
-        for name in names:
-            if arg == name and i + 1 < len(argv):
-                return argv[i + 1]
-            if name.startswith("--") and arg.startswith(name + "="):
-                return arg[len(name) + 1:]
-    return None
+def _user_option(tool: str, args: List[str]) -> Optional[str]:
+    """
+    The user given in the options of a tool. They end where the command it runs starts: in
+    'chpst -e /etc/env python -u main.py' the -u belongs to python. None when there is no such
+    option, or when one is unknown and the rest cannot be told apart.
+    """
+    short, long, names = _OPTION_DROPPERS[tool]
+    try:
+        options, _ = getopt.getopt(args, short, list(long))
+    except getopt.GetoptError:
+        return None
+    # The last one wins when it is repeated.
+    return next((value for name, value in reversed(options) if name in names), None)
 
 
 def _drops_privileges(argv: List[str]) -> bool:
@@ -67,10 +99,8 @@ def _drops_privileges(argv: List[str]) -> bool:
     if not args:
         return False
     tool, rest = os.path.basename(args[0]), args[1:]
-    if tool == "setpriv":
-        user = _option_value(rest, ("--reuid",))
-    elif tool in ("runuser", "chpst"):
-        user = _option_value(rest, ("-u", "--user"))
+    if tool in _OPTION_DROPPERS:
+        user = _user_option(tool, rest)
     elif tool in _POSITIONAL_DROPPERS:
         user = next((a for a in rest if not a.startswith("-")), None)
     else:
@@ -293,16 +323,22 @@ CMD ["python3", "main.py"]
     @staticmethod
     def _starts_unprivileged(entrypoint: Optional[str], cmd: Optional[str]) -> bool:
         """
-        Whether the command the container runs switches to an unprivileged user first. With an
+        Whether everything the container runs switches to an unprivileged user first. With an
         exec-form ENTRYPOINT, CMD is appended to it as arguments; a shell-form one ignores CMD.
+        In a shell form every command must switch: in 'gosu app ./migrate && ./server', the
+        server runs as root.
         """
-        command = entrypoint if entrypoint is not None else cmd
-        argv = _exec_argv(command) if command is not None else None
-        if not argv:
-            return False
-        if entrypoint is not None and entrypoint.lstrip().startswith("[") and cmd is not None:
-            argv += _exec_argv(cmd) or []
-        return _drops_privileges(argv)
+        if entrypoint is None:
+            commands = _commands(cmd) if cmd is not None else []
+        else:
+            commands = _commands(entrypoint)
+            if commands and entrypoint.lstrip().startswith("[") and cmd is not None:
+                wrapper = commands[0]
+                # Once the ENTRYPOINT has switched, so has whatever CMD holds.
+                if _drops_privileges(wrapper):
+                    return True
+                commands = [wrapper + command for command in _commands(cmd)]
+        return bool(commands) and all(_drops_privileges(command) for command in commands)
 
     @staticmethod
     def generate_hardened_dockerfile(target_path: str) -> str:

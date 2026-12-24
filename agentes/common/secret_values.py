@@ -9,6 +9,7 @@ provider-shaped token in a test typed by hand.
 """
 import re
 from collections import Counter
+from typing import Optional
 
 # A passphrase is several words by design ("correct horse battery staple"), so the prose
 # heuristic never clears a password-like name.
@@ -36,6 +37,38 @@ def is_token_like(word: str) -> bool:
     """Long and mixing letters with digits, like base64 or hex key material."""
     return (len(word) >= _TOKEN_WORD_MIN
             and any(c.isdigit() for c in word) and any(c.isalpha() for c in word))
+
+
+# 'postgres', 'my-app', 'Development': words in one case, joined as in an identifier.
+_ORDINARY_NAME_RE = re.compile(
+    r"(?:[a-z]{1,12}|[A-Z]{1,12}|[A-Z][a-z]{1,11})(?:[-_.](?:[a-z]{1,12}|[A-Z]{1,12}|[A-Z][a-z]{1,11}))*")
+
+
+def is_ordinary_name(value: str) -> bool:
+    """
+    A value that is also an everyday name, such as the password 'postgres'. Finding it somewhere
+    else ('image: postgres:15') does not mean that the credential is there.
+    """
+    return bool(_ORDINARY_NAME_RE.fullmatch(value))
+
+
+_KEY_HEADER = "-----BEGIN"
+_KEY_LINE_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
+
+
+def distinctive_part(secret: str) -> Optional[str]:
+    """
+    What to look for to find a secret in other files, where it may be laid out differently: a
+    line of the body of a private key, the longest line of any other text, or the value itself.
+    None when a private key has no body.
+    """
+    if _KEY_HEADER in secret:
+        # On one line in JSON, with its line breaks escaped. All the keys of a type can start
+        # with the same line; the second one is different in each.
+        body = _KEY_LINE_RE.findall(secret.split(_KEY_HEADER, 1)[1].replace("\\n", "\n"))
+        return body[1] if len(body) > 1 else body[0] if body else None
+    lines = secret.strip().splitlines()
+    return max(lines, key=len).strip() if lines else None
 
 
 # 'Basic dXNlcjpwYXNz', 'Bearer abc.def.ghi': an HTTP Authorization value, a credential however

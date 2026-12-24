@@ -308,6 +308,17 @@ def test_a_stage_built_from_another_keeps_its_user(tmp_path):
     'ENTRYPOINT ["/usr/local/bin/su-exec", "1000:1000", "app"]',
     'CMD runuser -u app -- python3 main.py',
     'CMD exec chpst -u app python3 main.py',
+    # The options of the tool end where the command starts, but may come before the user.
+    'CMD ["chpst", "-e", "/etc/env", "-u", "app", "python", "-u", "main.py"]',
+    'CMD ["chpst", "-Puapp", "main"]',
+    'CMD ["runuser", "--shell", "/bin/sh", "--user=app", "--", "python", "-u", "root"]',
+    # Every command of a shell form switches, and '&' in a redirection is not an operator.
+    'CMD gosu app ./migrate && exec gosu app ./server',
+    'CMD gosu app ./server --threads $(nproc) > /var/log/app.log 2>&1',
+    'CMD gosu app sh -c "./migrate && ./server"',
+    # A shell-form CMD is one argument for the ENTRYPOINT, which has already switched.
+    'ENTRYPOINT ["gosu", "app"]\nCMD ./migrate && ./server',
+    'ENTRYPOINT ["tini", "--"]\nCMD gosu app ./migrate; gosu app ./server',
     'CMD ["s6-setuidgid", "app", "app"]',
     # An init wrapper first, then CMD appended to an exec-form ENTRYPOINT.
     'ENTRYPOINT ["tini", "-g", "--"]\nCMD ["gosu", "app", "app"]',
@@ -326,6 +337,21 @@ def test_dropping_privileges_in_the_entrypoint_counts_as_a_user(tmp_path, comman
     # A variable cannot be judged here: its value comes from the build or the runtime.
     'ENTRYPOINT ["gosu", "$APP_USER", "app"]',
     'ENTRYPOINT ["python3", "-m", "gosu"]',
+    # An option of the program that is run is not one of the tool.
+    'CMD ["chpst", "-e", "/etc/env", "python", "-u", "main.py"]',
+    'CMD ["runuser", "python", "-u", "main.py"]',
+    'CMD ["setpriv", "--regid", "1000", "app", "--reuid=1000"]',
+    'CMD ["chpst", "-u"]',
+    'CMD ["chpst", "-u", "app", "-u", "root", "main"]',
+    'CMD ["chpst", "--unknown", "-u", "app", "main"]',
+    # In a shell form, what comes after the first command still runs as root.
+    'CMD gosu app ./migrate && ./server',
+    'CMD gosu app ./migrate; ./server',
+    'CMD gosu app ./migrate || ./server',
+    'CMD gosu app ./worker & ./server',
+    'CMD gosu app ./producer | ./consumer',
+    'CMD gosu app ./migrate&&./server',
+    'ENTRYPOINT ["tini", "--"]\nCMD gosu app ./migrate && ./server',
     # A shell-form ENTRYPOINT ignores CMD, so the gosu in CMD never runs.
     'ENTRYPOINT run.sh\nCMD ["gosu", "app", "app"]',
     'ENTRYPOINT ["gosu", "app", "app"',

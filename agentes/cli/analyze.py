@@ -132,7 +132,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     out_dir = args.output or ensure_reports_dir(base_dir)
     files = python_files(target)
 
-    findings = dicts(audits.sast(files, prefer_bandit=not args.no_bandit))
+    findings = dicts(audits.mark_local_secrets(audits.sast(files, prefer_bandit=not args.no_bandit), target))
     infra_findings, infra_count = audit_infra_and_deps(target, reports_dir=out_dir)
     findings.extend(infra_findings)
     vuln_stage, vuln_findings = dependency_vulnerability_stage(
@@ -177,7 +177,7 @@ def cmd_secrets(args: argparse.Namespace) -> int:
     findings: List[Finding] = []
     for fp in files:
         findings.extend(audits.scan_secrets(fp))
-    findings = audits.mark_local_secrets(findings)
+    findings = audits.mark_local_secrets(findings, target)
     if os.path.isdir(target):
         findings.extend(scan_escaped_symlinks(target))
     findings, silenced = drop_inline(findings)
@@ -316,7 +316,8 @@ def cmd_vulns(args: argparse.Namespace) -> int:
             "target": target, "manifests": manifests, "environments": environments,
             "status": "unchecked" if result.unchecked else ("fail" if code else "ok"),
             "dependencies_checked": result.checked, "dependencies_unpinned": result.unpinned,
-            "installed_packages": result.installed, "findings": dicts(vuln_findings), "inline_suppressed": silenced,
+            "dependencies_unresolved": result.unresolved, "installed_packages": result.installed,
+            "findings": dicts(vuln_findings), "inline_suppressed": silenced,
             "blocked_fixes": [{"package": n, "constraint": c, "file": f, "fixed": v} for n, c, f, v in result.blocked_fixes],
         })
         return code
@@ -334,11 +335,12 @@ def cmd_vulns(args: argparse.Namespace) -> int:
         ui.hint("Create the project's .venv or a lock file (poetry.lock, Pipfile.lock, pinned requirements) "
                 "and run it again.")
         return 0
-    if result.unpinned and not environments:
-        ui.warn(f"{result.unpinned} dependencies without an exact version cannot be checked. "
-                "Pin them with 'agentes fix' or use a lock file.")
-    elif result.unpinned and not _has_lock_file(root, manifests):
-        ui.hint(f"{result.unpinned} dependencies are declared with ranges and there is no lock file: the installed "
+    if result.unresolved:
+        ui.warn(f"{result.unresolved} dependencies without an exact version cannot be checked: no lock file or "
+                "installed environment gives their version. Pin them with 'agentes fix' or use a lock file.")
+    resolved = result.unpinned - result.unresolved
+    if resolved and environments and not _has_lock_file(root, manifests):
+        ui.hint(f"{resolved} dependencies are declared with ranges and there is no lock file: the installed "
                 "versions were checked, but a fresh install (a container build, another machine) may get others.")
     show_findings(vuln_findings, args.limit, empty="No known vulnerabilities.")
     show_inline_note(silenced)

@@ -349,6 +349,8 @@ Each stage has a status: `OK` (passed), `FAILED` (the stage has blocking finding
 - `N declared with ranges and no lock file, so a fresh install may differ`: the installed
   packages were checked, but the declared dependencies use ranges (`>=`, `~=`) and there is no
   lock file, so a container build or another machine may install other versions.
+- `N without an exact version (cannot be checked)`: neither an installed environment nor a lock
+  file says which version of those dependencies is used, so they were not looked up.
 - `not checked`: the vulnerability stage found nothing with an exact version to look up.
 
 Below the table, findings are grouped into `Security`, `Code quality` and `Style and best
@@ -589,6 +591,8 @@ the JSON report.
   summary counts them, and says when there is no lock file (`poetry.lock`, `Pipfile.lock`,
   `package-lock.json`, `uv.lock`, `pdm.lock` or `pylock.toml`): without one, a fresh install may
   get versions other than the ones checked.
+- Dependencies that are neither installed nor in a lock file (an npm package, an extra) are
+  counted apart, as `without an exact version (cannot be checked)`.
 - Possible statuses:
   - `OK`: there are no manifests or environments, or no blocking vulnerabilities.
   - `SKIPPED`: offline mode, OSV did not respond, or nothing can be checked (every
@@ -741,8 +745,10 @@ In order of reliability:
 | `package-lock.json`   | npm       | Every locked version.                                  |
 
 Dependencies declared with ranges (`>=`, `<`, `^`, `~`) cannot be checked on their own, because
-the installed version is unknown. If nothing can be checked, the command says so and returns
-`0`:
+the installed version is unknown. Those that are not installed in the environment nor listed in a
+lock file are counted in a warning: a project with a `.venv` and a `package.json` has its Python
+packages checked, but not the npm ones. If nothing can be checked, the command says so and
+returns `0`:
 
 ```text
 [WARN] No dependency was checked: all 4 declared ones use ranges, and there is no installed environment or lock file with exact versions.
@@ -1636,20 +1642,30 @@ Test files are `test_*.py`, `*_test.py` and `conftest.py`.
 severity. See the [Bandit documentation](https://bandit.readthedocs.io) for its rule list. Some
 of its results are left out because they repeat another check or do not apply:
 
-- Importing `pickle`, `subprocess` or an XML parser (B403 to B409): Bandit checks every use of
-  them (B301, B602 to B607, B313 to B319), so the import warning only repeats those. Imports
-  with no such check (telnet, FTP, pycrypto...) are still reported.
+- Importing `pickle`, `subprocess` or an XML parser (B403 to B409): Bandit also checks their use
+  (B301, B602 to B607, B313 to B319), so the import warning only repeats those results. It stays
+  when the file uses them in a way Bandit does not check: a function it does not know
+  (`ET.XML(data)`), one that is passed around instead of called (`map(pickle.loads, rows)`) or
+  the module itself (`Cache(serializer=pickle)`). Building XML or `pickle.dumps()` read nothing,
+  so they do not count. Imports with no such check (telnet, FTP, pycrypto...) are always reported.
 - Starting a process without a shell (B603 for `subprocess`, B606 for `os.exec*` and
-  `os.spawn*`) when the program is fixed in the code: a string literal or `sys.executable`,
-  also inside `str()` or `Path()`. When it comes from a variable (`[app_name]`, `cmd`) the
-  finding stays: that is where untrusted input could pick what runs.
+  `os.spawn*`) when what runs is fixed in the code: the program is a string literal or
+  `sys.executable`, also inside `str()` or `Path()`. When it comes from a variable (`[app_name]`,
+  `cmd`, `executable=prog`) the finding stays: that is where untrusted input could pick what
+  runs. It also stays when the program is a shell or an interpreter and the code or script it is
+  given is not a literal (`["bash", "-c", cmd]`, `[sys.executable, script]`), and when it is a
+  launcher such as `env`, `sudo`, `ssh` or `timeout` with any argument that is not. What follows
+  a fixed script is only data: `[sys.executable, "-m", "pytest", path]` is not reported. A path
+  built from literals and `__file__` counts as fixed, and so does a constant of the module with
+  such a value (`RUNNER = Path(__file__).parent / "runner.py"`), unless something else in the
+  file gives that name another value.
 - A "hardcoded password" (B105 to B107) whose value is a description next to a credential-like
   name, as in `"HASS_TOKEN": "Home Assistant (smart home)"`, with the same rule the
   [secret detection](#secret-detection) uses. A password-like name keeps the finding, because a
-  passphrase has spaces.
+  passphrase has spaces; so does a text that the file also gives to such a name.
 - In test files: `assert` (B101), sample passwords (B105 to B107), `/tmp` paths (B108),
   `urlopen()` against a local server (B310), binding to `0.0.0.0` (B104) and running tools to set
-  up a scenario (B603, B606, B607).
+  up a scenario (B404, B603, B606, B607).
 
 **Merging and calibration.** Bandit, the AST engine and the SOLID auditor sometimes detect the
 same thing on the same line. Those findings are grouped by topic (swallowed exceptions, broad
@@ -1718,15 +1734,33 @@ git repository, a secret is reported as `LOW` under the rule `SECRET-LOCAL`, and
 - matches `.gitignore` (or another git exclude file),
 - is not tracked, and
 - has never been committed in any branch, tag or stash. A file that was committed and later
-  removed and ignored still has its value in the history, so it stays `HIGH`.
+  removed and ignored still has its value in the history, so it stays `HIGH`,
 
-The message adds that the value stays on that machine, and the advice to keep the file out of
-backups and shared folders or to read the value from an environment variable. Without git,
-outside a repository, or when git refuses to read it (a repository owned by another user, for
-example), every secret stays `HIGH`. Git runs with the repository's `core.fsmonitor` and hooks
-disabled, so an audited repository cannot get its own commands run. `SECRET-LOCAL` findings are
-not stored in a [baseline](#baseline): they never fail the analysis, and the baseline, which is
-meant to be committed, would copy fragments of them into the repository.
+and the value itself is not in the history either, in any file or commit message: a file that
+was renamed when it was made local, or a token moved from the code to a local file, are still
+published in an old commit. A value that is also an everyday word (`postgres`) only counts where
+it is given to a secret-looking name.
+
+A hardcoded secret that the static analysis reports in a local `.py` file (`local_settings.py`)
+is treated in the same way: it becomes `SAST-LOW`.
+
+The message adds the advice to keep the file out of builds, backups and shared folders or to
+read the value from an environment variable. Every secret stays `HIGH`:
+
+- without git, outside a repository, or when git refuses to read it (a repository owned by
+  another user, for example);
+- when the history is not whole: a shallow clone (`--depth 1`, the default of
+  `actions/checkout`), a partial one, or one that takes more than a minute to read;
+- when git ignores the target itself. Build output is usually ignored, so
+  `agentes secrets public/` still fails and can stop a deployment. For the same reason,
+  `agentes secrets config.yaml` fails if that file is ignored. Auditing the whole project does not
+  check whether an ignored folder gets published: audit that folder on its own.
+
+Git runs without the options that let a repository choose a program to run (`core.fsmonitor`,
+hooks, `gpg.program`, downloading missing objects), so an audited repository cannot get its own
+commands run. `SECRET-LOCAL` findings are not stored in a [baseline](#baseline): they never fail
+the analysis, and the baseline, which is meant to be committed, would copy fragments of them
+into the repository.
 
 ### Dockerfile
 
@@ -1752,8 +1786,10 @@ user counts as a `USER`: `setpriv --reuid`, `gosu USER`, `su-exec USER`, `runuse
 `dumb-init`, `catatonit`). The container then keeps root only until that switch, which is how it
 can hand a few capabilities (`NET_RAW`, `NET_ADMIN`) over to the unprivileged process, something a
 `USER` instruction cannot do. With an exec-form `ENTRYPOINT`, `CMD` is appended to it; a
-shell-form one ignores `CMD`, as Docker does. A user given as a variable (`gosu $APP_USER`)
-cannot be judged, so it does not count.
+shell-form one ignores `CMD`, as Docker does. In a shell form every command has to switch: in
+`gosu app ./migrate && ./server` the server runs as root. The options of the tool end where the
+command starts, so the `-u` in `chpst -e /etc/env python -u main.py` names no user. A user given as
+a variable (`gosu $APP_USER`) cannot be judged, so it does not count.
 
 `FROM scratch`, `FROM <earlier stage>` and images pinned by digest (`@sha256:...`) need no tag,
 and `--platform=...` is skipped. In `localhost:5000/app` the `:5000` is a registry port, not a
@@ -1980,7 +2016,7 @@ Each stage has `name`, `status` (`ok`, `fail` or `skipped`), `summary` and
 | `refactor_metrics`  | `files_analyzed`, `metrics` (lines, comments, functions, average complexities), `recommendations`, `errors`. |
 | `documentation`     | `files_analyzed`, `frameworks`, `errors`.                                       |
 | `infra_and_deps`    | `files_scanned`.                                                                |
-| `dependency_vulns`  | `manifests`, `environments`, `dependencies_checked`, `dependencies_unpinned`, `installed_packages`, `blocked_fixes`. |
+| `dependency_vulns`  | `manifests`, `environments`, `dependencies_checked`, `dependencies_unpinned`, `dependencies_unresolved` (those of them with no known version, not checked), `installed_packages`, `blocked_fixes`. |
 
 Examples with `jq`:
 
@@ -2023,7 +2059,7 @@ table says they are suggestions that do not fail the audit. All content coming f
 | `pipeline`    | The full report described above.                                                  |
 | `analyze`     | `target`, `files`, `findings`, `inline_suppressed`, `vulnerability_check`, `artifacts`. |
 | `secrets`     | `target`, `files_scanned`, `findings`, `inline_suppressed`.                       |
-| `vulns`       | `target`, `manifests`, `environments`, `status` (`ok`, `fail` or `unchecked`), `dependencies_checked`, `dependencies_unpinned`, `installed_packages`, `findings`, `inline_suppressed`, `blocked_fixes`. |
+| `vulns`       | `target`, `manifests`, `environments`, `status` (`ok`, `fail` or `unchecked`), `dependencies_checked`, `dependencies_unpinned`, `dependencies_unresolved`, `installed_packages`, `findings`, `inline_suppressed`, `blocked_fixes`. |
 | `audit`       | `target`, `kind`, `files`, `findings`, `inline_suppressed`.                       |
 | `metrics`     | `target`, `totals`, `files`, `functions`, `findings`, `recommendations`, `inline_suppressed`. |
 | `fix`         | `file`, `dry_run`, `corrections`, `changes`, `unresolved`, `vulnerabilities`, `vulnerability_check_error`. |

@@ -253,6 +253,20 @@ def test_stage_summary_mentions_ranges_and_a_missing_lock_file(tmp_path, monkeyp
     assert "2 declared with ranges" in stage["summary"] and "no lock file" not in stage["summary"]
 
 
+def test_stage_summary_tells_apart_what_no_version_is_known_of(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["Pillow>=10"]\n[project.optional-dependencies]\ndev = ["pytest>=7"]\n'
+        '[tool.poetry.dependencies]\npython = "^3.9"\nRequests = "^2.0"\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"dependencies": {"pillow": "^1.0.0"}}', encoding="utf-8")
+    _venv(tmp_path, [("pillow", "12.3.0"), ("requests", "2.32.3")])
+    monkeypatch.setattr(vulns, "query_osv", lambda deps, timeout=15.0: {d.key: [] for d in deps})
+    stage, _ = dependency_vulnerability_stage(str(tmp_path), check=True)
+    # Not installed: the pytest extra and the npm package that is only called like a Python one.
+    assert (stage["dependencies_unpinned"], stage["dependencies_unresolved"]) == (4, 2)
+    assert "2 declared with ranges and no lock file" in stage["summary"]
+    assert "2 without an exact version (cannot be checked)" in stage["summary"]
+
+
 def test_constraint_that_blocks_the_fix_and_installed_version(tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = ["Pillow>=10,<13"]\n', encoding="utf-8")
     env = _venv(tmp_path, [("pillow", "12.3.0")])

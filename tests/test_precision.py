@@ -1,4 +1,5 @@
 """Precision on real projects: no duplicates across engines, calibrated severity and no invented APIs."""
+import ast
 import json
 import os
 import subprocess
@@ -1347,6 +1348,60 @@ def test_bandit_import_warnings_are_left_to_the_checks_of_each_use(tmp_path, mon
     assert [line for line, _, _ in analyzer._analyze_batch_with_bandit([path])[path]] == [8, 9, 10]
 
 
+ET, SAX, DOM = "import xml.etree.ElementTree as ET\n", "import xml.sax\n", "from xml.dom import minidom\n"
+IMPORTS_AND_USES = [
+    # (code of the import warning, source, code and line of the use Bandit reports, whether the warning stays)
+    ("B405", ET + "ET.fromstring(data)\n", ("B314", 2), False),
+    ("B405", ET + "ET.XML(data)\n", None, True),
+    ("B405", ET + "ET.fromstring(data)\nET.XMLPullParser()\n", ("B314", 2), True),
+    ("B405", ET + "ET.fromstring(data)  # nosec\n", None, False),
+    ("B405", "from xml.etree.ElementTree import XMLID as read\nread(data)\n", None, True),
+    ("B405", "from xml.etree.ElementTree import *\n", None, True),
+    ("B405", ET + "ET.ElementTree().parse(path)\n", None, True),
+    ("B405", ET + "ET.ElementTree(None, path)\n", None, True),
+    ("B405", ET + "tree = ET.ElementTree()\ntree.parse(path)\n", None, True),
+    ("B405", "from xml.etree.ElementTree import ElementTree\nElementTree(file=path)\n", None, True),
+    # Building or writing XML reads nothing.
+    ("B405", ET + "root = ET.Element('a')\nET.SubElement(root, 'b')\nET.ElementTree(root).write(path)\n", None, False),
+    ("B405", ET + "def show(tree: ET.ElementTree, how: ET.XMLParser) -> ET.Element: ...\n", None, False),
+    ("B406", "from xml.sax.saxutils import escape\nescape(text)\n", None, False),
+    ("B406", SAX + "parse = xml.sax.parse\n", None, True),
+    ("B407", "from xml.dom import expatbuilder\nexpatbuilder.parseFragment(a, b)\n", None, True),
+    ("B408", DOM + "minidom.Document()\n", None, False),
+    ("B408", DOM + "readers = {'xml': minidom.parseString}\n", None, True),
+    ("B409", "import xml.dom.pulldom\nlist(map(xml.dom.pulldom.parse, paths))\n", None, True),
+    ("B403", "import pickle\npickle.dumps(data)\n", None, False),
+    ("B403", "import pickle\npickle.loads(data)\n", ("B301", 2), False),
+    ("B403", "import pickle\nlist(map(pickle.loads, rows))\n", None, True),
+    ("B403", "import pickle\nclass Safe(pickle.Unpickler): ...\n", None, True),
+    ("B403", "import pickle\nCache(serializer=pickle)\n", None, True),
+    ("B403", "try:\n    import cPickle as pickle\nexcept ImportError:\n    pickle = None\n", None, False),
+    ("B404", "import subprocess\nsubprocess.run(['ls'])\n", ("B603", 2), False),
+    ("B404", "import subprocess\nlist(map(subprocess.run, commands))\n", None, True),
+    ("B404", "import subprocess\nrunning: 'list' = []\nisinstance(p, subprocess.Popen)\n"
+             "def stop(p: subprocess.Popen) -> None: ...\n", None, False),
+]
+
+
+@pytest.mark.parametrize("code, source, use, kept", IMPORTS_AND_USES)
+def test_bandit_import_warning_stays_when_a_use_was_not_checked(tmp_path, monkeypatch, code, source, use, kept):
+    (tmp_path / "mod.py").write_text(source, encoding="utf-8")
+    path = str(tmp_path / "mod.py")
+    results = [_bandit_result(path, code, line=1, severity="LOW")]
+    if use:
+        results.append(_bandit_result(path, use[0], line=use[1]))
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": results}))
+    messages = [msg for _, _, msg in analyzer._analyze_batch_with_bandit([path])[path]]
+    assert any(code in msg for msg in messages) is kept
+
+
+def test_bandit_import_of_subprocess_in_a_test_is_not_reported(tmp_path, monkeypatch):
+    path = str(tmp_path / "test_mod.py")
+    (tmp_path / "test_mod.py").write_text("import subprocess\nreal = subprocess.run\n", encoding="utf-8")
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": [_bandit_result(path, "B404", line=1)]}))
+    assert analyzer._analyze_batch_with_bandit([path])[path] == []
+
+
 PROCESS_CALLS = """import os, subprocess, sys
 from pathlib import Path
 subprocess.run(["ffmpeg", "-i", "x"])
@@ -1380,6 +1435,108 @@ def test_bandit_process_calls_are_kept_when_the_program_comes_from_data(tmp_path
     assert batch[test_path] == []
 
 
+# (call, whether it can run something that is not fixed in the code)
+PROGRAMS_THAT_RUN_OTHERS = [
+    # The code to run is an argument.
+    ('subprocess.run(["/bin/bash", "-c", cmd])', True),
+    ('subprocess.run(["bash", "-o", "pipefail", "-ec", cmd])', True),
+    ('subprocess.run([sys.executable, "-c", code])', True),
+    ('subprocess.run([sys.executable, "-W", "ignore", "-c", code])', True),
+    ('subprocess.run([str(sys.executable), script])', True),
+    ('subprocess.run([sys.executable, "-m", module])', True),
+    ('subprocess.run(["/usr/bin/python3.11", *argv])', True),
+    ('subprocess.run(["/usr/bin/perl", "-I", "lib", "-e", code])', True),
+    ('subprocess.run(("node", f"{name}.js"))', True),
+    ('os.execv("/bin/sh", ["sh", "-c", cmd])', True),
+    ('os.execv("/bin/sh", argv)', True),
+    ('os.execl("/bin/sh", "sh", "-c", cmd)', True),
+    ('os.spawnl(os.P_WAIT, "/bin/sh", "sh", "-c", cmd)', True),
+    ('os.spawnv(os.P_WAIT, "/bin/sh", ["sh", "-c", cmd])', True),
+    # The code is fixed, and what follows are only its arguments.
+    ('subprocess.run(["/bin/sh", "-c", "echo hello"])', False),
+    ("""subprocess.run(["/bin/sh", "-c", 'ls -- "$1"', "_", path])""", False),
+    ('subprocess.run([sys.executable, "-m", "pytest", path])', False),
+    ('subprocess.run([sys.executable, "-I", "tool.py", *args])', False),
+    ('subprocess.run([sys.executable])', False),
+    ('subprocess.run("/bin/bash")', False),
+    ('os.execl("/bin/sh", "sh", "deploy.sh", target)', False),
+    # A launcher runs one of its arguments, or hands them all to another shell.
+    ('subprocess.run(["/usr/bin/env", cmd])', True),
+    ('subprocess.run(["/usr/bin/sudo", "-u", "app", cmd])', True),
+    ('subprocess.run(["/usr/bin/timeout", "5", cmd])', True),
+    ('subprocess.run(["/usr/bin/ssh", "host", cmd])', True),
+    ('subprocess.run(["C:\\\\Windows\\\\System32\\\\CMD.EXE", "/c", "dir", path])', True),
+    ('subprocess.run(["/usr/bin/sudo", sys.executable, "-m", "pip"])', False),
+    # Any other program only gets data.
+    ('subprocess.run(["/usr/bin/git", "clone", url])', False),
+    # executable= is the program that runs; the first argument is then only its name.
+    ('subprocess.run(["/bin/ls"], executable=prog)', True),
+    ('subprocess.Popen(["/bin/ls"], -1, prog)', True),
+    ('subprocess.run([name, "-l"], executable="/bin/ls")', False),
+    ('subprocess.run(argv, executable="/bin/ls")', False),
+    ('subprocess.run(argv, executable="/bin/bash")', True),
+    ('subprocess.run(["x", "-c", cmd], executable="/bin/bash")', True),
+    ('subprocess.run(["/bin/ls"], executable=None)', False),
+]
+
+
+@pytest.mark.parametrize("call, kept", PROGRAMS_THAT_RUN_OTHERS)
+def test_bandit_process_calls_that_run_code_from_their_arguments_are_kept(tmp_path, monkeypatch, call, kept):
+    path = str(tmp_path / "runner.py")
+    (tmp_path / "runner.py").write_text(f"import os, subprocess, sys\n{call}\n", encoding="utf-8")
+    code = "B606" if call.startswith("os.") else "B603"
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps(
+        {"results": [_bandit_result(path, code, line=2, severity="LOW")]}))
+    assert bool(analyzer._analyze_batch_with_bandit([path])[path]) is kept
+
+
+RUNNER = 'ROOT = Path(__file__).resolve().parent.parent\nRUNNER = ROOT / "core" / "runner.py"\n'
+CONSTANTS_IN_PROCESS_CALLS = [
+    # (module, call on its last line, whether the finding stays)
+    (RUNNER, 'subprocess.run([sys.executable, "-I", str(RUNNER), "run", folder])', False),
+    (RUNNER, 'def go(folder): subprocess.run([sys.executable, RUNNER, folder])', False),
+    ("", 'subprocess.run([sys.executable, str(Path(__file__).parents[1] / "tool.py"), path])', False),
+    ('HERE = os.path.dirname(os.path.abspath(__file__))\n',
+     'subprocess.run([sys.executable, os.path.join(HERE, "tool.py"), path])', False),
+    ('HERE = os.path.dirname(__file__)\n', 'subprocess.run([sys.executable, f"{HERE}/tool.py", path])', False),
+    ('TOOL = Path("tools").joinpath("a", "b.py").absolute().as_posix()\n',
+     'subprocess.run([sys.executable, TOOL, path])', False),
+    ('PY = sys.executable\nMODULE: str = "py" + "test"\n', 'subprocess.run([PY, "-m", MODULE, path])', False),
+    ('GIT = "/usr/bin/git"\n', 'subprocess.run([GIT, "clone", url])', False),
+    # The program is known through the constant, and it is one that runs its arguments.
+    ('SHELL = "/bin/bash"\n', 'subprocess.run([SHELL, "-c", cmd])', True),
+    ('BIN = Path("/usr") / "bin"\n', 'subprocess.run([BIN / "env", cmd])', True),
+    # The value comes from outside of the code, or part of it does.
+    ('ROOT = Path(os.environ["ROOT"])\n', 'subprocess.run([sys.executable, ROOT / "tool.py"])', True),
+    ('ROOT = Path(__file__).parent / sys.argv[1]\n', 'subprocess.run([sys.executable, ROOT / "tool.py"])', True),
+    ('ROOT = Path.home()\n', 'subprocess.run([sys.executable, str(ROOT)])', True),
+    ('TOOL = "a.py".replace("a", name)\n', 'subprocess.run([sys.executable, TOOL])', True),
+    # The name may stand for something else where it is used.
+    (RUNNER, 'def go(RUNNER): subprocess.run([sys.executable, RUNNER])', True),
+    (RUNNER + "def set_runner(path):\n    global RUNNER\n    RUNNER = path\n",
+     'subprocess.run([sys.executable, RUNNER])', True),
+    (RUNNER + "for RUNNER in found: pass\n", 'subprocess.run([sys.executable, RUNNER])', True),
+    (RUNNER + "from settings import path as RUNNER\n", 'subprocess.run([sys.executable, RUNNER])', True),
+    (RUNNER + "RUNNER /= name\n", 'subprocess.run([sys.executable, RUNNER])', True),
+    ('if name:\n    TOOL = "a.py"\n', 'subprocess.run([sys.executable, TOOL])', True),
+    ('def f():\n    TOOL = "a.py"\n', 'subprocess.run([sys.executable, TOOL])', True),
+    ('A = B / "a"\nB = A / "b"\n', 'subprocess.run([sys.executable, A])', True),
+    # A hostile file cannot make the text of a constant grow without limit.
+    ('A0 = "aaaaaaaaaa"\n' + "".join(f"A{n + 1} = A{n} + A{n}\n" for n in range(60)),
+     'subprocess.run([sys.executable, A60])', True),
+]
+
+
+@pytest.mark.parametrize("module, call, kept", CONSTANTS_IN_PROCESS_CALLS)
+def test_bandit_process_calls_with_constants_of_the_module(tmp_path, monkeypatch, module, call, kept):
+    source = f"import os, subprocess, sys\nfrom pathlib import Path\n{module}{call}\n"
+    path = str(tmp_path / "runner.py")
+    (tmp_path / "runner.py").write_text(source, encoding="utf-8")
+    result = _bandit_result(path, "B603", line=source.count("\n"), severity="LOW")
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": [result]}))
+    assert bool(analyzer._analyze_batch_with_bandit([path])[path]) is kept
+
+
 def test_bandit_unparsable_file_keeps_every_process_call(tmp_path, monkeypatch):
     (tmp_path / "broken.py").write_text('subprocess.run(["ls"]\n', encoding="utf-8")
     path = str(tmp_path / "broken.py")
@@ -1410,6 +1567,45 @@ def test_bandit_hardcoded_password_that_is_a_description_is_dropped(tmp_path, mo
     # Kept: a value with no prose, password-like names (a passphrase has spaces), a value whose
     # name cannot be read from its line, and a message in an unknown wording.
     assert sorted(line for line, _, _ in analyzer._analyze_batch_with_bandit([path])[path]) == [3, 4, 5, 7, 8]
+
+
+@pytest.mark.parametrize("source, kept", [
+    ('def connect(password: str = "{v}"): pass', True),
+    ('def connect(*, password: "Optional[str]" = "{v}"): pass', True),
+    ('def connect(\n    host,\n    db_pass: str = "{v}",\n): pass', True),
+    ('settings.password: str = "{v}"', True),
+    ('config["password"] = "{v}"', True),
+    ('token = password = "{v}"', True),
+    # The same text also described something: the password still counts.
+    ('LABELS = {{"token": "{v}"}}\npassword = "{v}"', True),
+    ('def connect(host, token: str = "{v}", /, *, retries=3): pass', False),
+    ('connect = lambda token="{v}": token', False),
+    ('config["token"] = "{v}"', False),
+])
+def test_bandit_hardcoded_password_is_judged_by_the_name_it_is_given_to(tmp_path, monkeypatch, source, kept):
+    value = "correct horse battery staple now"
+    path = str(tmp_path / "settings.py")
+    (tmp_path / "settings.py").write_text(source.format(v=value) + "\n", encoding="utf-8")
+    # Bandit reports a default value at the line of the 'def', wherever the value is.
+    result = dict(_bandit_result(path, "B107", line=1, severity="LOW"),
+                  issue_text=f"Possible hardcoded password: '{value}'")
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": [result]}))
+    assert bool(analyzer._analyze_batch_with_bandit([path])[path]) is kept
+
+
+@pytest.mark.parametrize("prefix", [
+    b"\f\n", b"# page one\x0cpage two\n", "# a\u2028b\x85c\n".encode(), b"\xef\xbb\xbf# byte order mark\n",
+    b"# windows\r\n", b"# old mac\r", b"# -*- coding: latin-1 -*-\n# caf\xe9\n",
+])
+def test_bandit_lines_match_those_of_the_parser(tmp_path, monkeypatch, prefix):
+    # str.splitlines() also splits on form feeds and other separators, which are no line breaks in Python.
+    source = prefix + b'import subprocess\nsubprocess.run(["/bin/ls"])\nsubprocess.run([prog])\n'
+    (tmp_path / "runner.py").write_bytes(source)
+    path = str(tmp_path / "runner.py")
+    first = next(n.lineno for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call))
+    results = [_bandit_result(path, "B603", line=n, severity="LOW") for n in (first, first + 1)]
+    analyzer = _fake_bandit(monkeypatch, lambda chunk: json.dumps({"results": results}))
+    assert [line for line, _, _ in analyzer._analyze_batch_with_bandit([path])[path]] == [first + 1]
 
 
 def test_bandit_returns_paths_exactly_as_requested(tmp_path, monkeypatch):

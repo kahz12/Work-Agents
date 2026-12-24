@@ -262,6 +262,7 @@ def dependency_vulnerability_stage(
             summary=(f"not checked: no dependency with an exact version and no installed environment "
                      f"({result.unpinned} declared with ranges). Add a lock file or a .venv to the project"),
             dependencies_checked=0, dependencies_unpinned=result.unpinned,
+            dependencies_unresolved=result.unresolved,
         )
         return stage, []
     items = [f.to_dict() for f in result.findings]
@@ -273,11 +274,13 @@ def dependency_vulnerability_stage(
         parts.append(f"{result.installed} installed in {', '.join(stage['environments'])}")
         # The installed versions are the ones checked, but without a lock file a fresh install
         # (a container build, another machine) may resolve the ranges to other versions.
-        if result.unpinned:
+        resolved = result.unpinned - result.unresolved
+        if resolved:
             lock_note = "" if _has_lock_file(root, manifests) else " and no lock file, so a fresh install may differ"
-            parts.append(f"{result.unpinned} declared with ranges{lock_note}")
-    elif result.unpinned:
-        parts.append(f"{result.unpinned} without an exact version (cannot be checked)")
+            parts.append(f"{resolved} declared with ranges{lock_note}")
+    if result.unresolved:
+        # Declared, but not installed nor in a lock file: an npm package, an extra...
+        parts.append(f"{result.unresolved} without an exact version (cannot be checked)")
     if result.blocked_fixes:
         parts.append(f"{len(result.blocked_fixes)} constraints block installing the fix")
     stage.update(
@@ -286,6 +289,7 @@ def dependency_vulnerability_stage(
         findings_count=len(items),
         dependencies_checked=result.checked,
         dependencies_unpinned=result.unpinned,
+        dependencies_unresolved=result.unresolved,
         installed_packages=result.installed,
         blocked_fixes=[{"package": n, "constraint": c, "file": os.path.relpath(f, root), "fixed": v}
                        for n, c, f, v in result.blocked_fixes],
@@ -422,7 +426,8 @@ def _sast_stage(run: _PipelineRun, prefer_bandit: bool) -> Tuple[Dict[str, Any],
     """Batch static analysis (Bandit + AST rules). Returns (stage, unfiltered findings, findings)."""
     from ..quality.static_checker import StaticCodeAnalyzer
 
-    sast_raw = [f.to_dict() for f in audits.sast(run.scanned, prefer_bandit=prefer_bandit)]
+    sast_raw = [f.to_dict() for f in audits.mark_local_secrets(
+        audits.sast(run.scanned, prefer_bandit=prefer_bandit), run.target)]
     findings = run.keep(sast_raw)
     high = blocking_count(findings)
     bandit_used = prefer_bandit and bool(run.scanned) and StaticCodeAnalyzer.bandit_command() is not None
@@ -453,7 +458,7 @@ def _secrets_stage(run: _PipelineRun, not_scanned: Set[str]) -> Tuple[Dict[str, 
         found.extend(audits.scan_secrets(fp))
     secret_findings: List[Dict[str, Any]] = []
     scan_errors: List[Dict[str, Any]] = []
-    for item in audits.mark_local_secrets(found):
+    for item in audits.mark_local_secrets(found, run.target):
         # An unreadable file never counts as clean: it is listed separately and fails the stage too.
         (scan_errors if item.rule_id == "SECRET-SCAN-ERROR" else secret_findings).append(item.to_dict())
     secret_findings, scan_errors = run.keep(secret_findings), run.keep(scan_errors)

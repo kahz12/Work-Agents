@@ -667,6 +667,35 @@ def test_vulns_points_out_ranges_without_a_lock_file(run, tmp_path, simulated_ne
     assert code == 0 and "no lock file" not in out
 
 
+@pytest.mark.parametrize("installed, resolved, unresolved", [(True, 1, 2), (False, 0, 3)])
+def test_vulns_does_not_claim_to_have_checked_what_is_not_installed(run, tmp_path, simulated_network, installed,
+                                                                    resolved, unresolved):
+    # The environment says nothing about npm packages, nor about an empty .venv's dependencies.
+    (tmp_path / "requirements.txt").write_text("requests>=2\nflask==2.0.0\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"dependencies": {"lodash": "^4.0.0", "axios": "^0.21.0"}}', encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    if installed:
+        site = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages" / "requests-2.32.3.dist-info"
+        site.mkdir(parents=True)
+        (site / "METADATA").write_text("Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n", encoding="utf-8")
+    _, out, _ = run("vulns", str(tmp_path), "--no-color")
+    text = " ".join(out.split())
+    assert f"{unresolved} dependencies without an exact version cannot be checked" in text
+    assert (f"{resolved} dependencies are declared with ranges" in text) is installed
+    _, out, _ = run("vulns", str(tmp_path), "--json")
+    data = json.loads(out)
+    assert data["dependencies_unpinned"] == 3 and data["dependencies_unresolved"] == unresolved
+
+
+def test_vulns_ranges_resolved_by_a_lock_file_were_checked(run, tmp_path, simulated_network):
+    (tmp_path / "package.json").write_text('{"dependencies": {"Lodash": "^4.0.0"}}', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text(json.dumps(
+        {"packages": {"": {}, "node_modules/lodash": {"version": "4.17.21"}}}), encoding="utf-8")
+    code, out, _ = run("vulns", str(tmp_path), "--no-color")
+    assert code == 0 and "cannot be checked" not in out and "No known vulnerabilities" in out
+
+
 def test_vulns_when_osv_does_not_respond(run, tmp_path, simulated_network, monkeypatch):
     from agentes.quality import vulnerabilities
 

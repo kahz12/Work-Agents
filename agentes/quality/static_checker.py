@@ -6,11 +6,25 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from collections import Counter
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from ..common.handlers import silent_return
 from ..common.imports import ImportMap, attr_chain
-from ..common.secret_values import looks_like_prose, names_a_location
+from ..common.secret_values import distinctive_part, looks_like_prose, names_a_location
 from ..common.sources import is_test_file
 
 
@@ -387,6 +401,8 @@ class AnalysisState:
         self.filename = filename
         self.is_test = is_test_file(filename)
         self.issues: List[Issue] = []
+        # Line and literal of each hardcoded secret reported (see hardcoded_secret_values).
+        self.secrets: List[Tuple[int, ast.Constant]] = []
         # Empty until enter() visits the module. It is traversal data, not an injected collaborator.
         self.imports = ImportMap("")  # agentes: ignore[SOLID-DIP]
         # Classes and functions enclosing the current node, outermost first.
@@ -402,6 +418,12 @@ class AnalysisState:
 
     def issue(self, line: int, level: str, message: str) -> None:
         self.issues.append((line, level, message))
+
+    def secret(self, line: int, where: str, value: Optional[ast.AST]) -> None:
+        """Report a hardcoded secret. The message says where it is, never its value."""
+        self.issue(line, "HIGH", f"Possible hardcoded secret in {where}.")
+        if isinstance(value, ast.Constant):
+            self.secrets.append((line, value))
 
     def enter(self, node: ast.AST) -> Callable[[], object]:
         """
@@ -869,7 +891,7 @@ def _check_secret_target(state: AnalysisState, target: ast.AST, value: Optional[
     if not name:
         return
     if not state.is_test and _names_a_secret(name) and _is_real_secret_value(value, name):
-        state.issue(lineno, "HIGH", f"Possible hardcoded secret in '{name}'.")
+        state.secret(lineno, f"'{name}'", value)
     elif _names_sensitive_random(name) and _uses_insecure_random(value):
         state.issue(lineno, "HIGH", "The 'random' module is used to generate sensitive material; use 'secrets' instead.")
 
@@ -892,14 +914,14 @@ def _rule_secret_in_dict(state: AnalysisState, node: ast.Dict) -> None:
     for key, value in zip(node.keys, node.values):
         if isinstance(key, ast.Constant) and isinstance(key.value, str) \
                 and _names_a_secret(key.value) and _is_real_secret_value(value, key.value):
-            state.issue(node.lineno, "HIGH", f"Possible hardcoded secret in key '{key.value}'.")
+            state.secret(node.lineno, f"key '{key.value}'", value)
 
 
 def _rule_secret_in_keyword(state: AnalysisState, node: ast.keyword) -> None:
     """Keyword arguments (connect(password="...")): the secret goes straight into the call."""
     if not state.is_test and node.arg and _names_a_secret(node.arg) \
             and _is_real_secret_value(node.value, node.arg):
-        state.issue(getattr(node.value, "lineno", 0), "HIGH", f"Possible hardcoded secret in argument '{node.arg}'.")
+        state.secret(getattr(node.value, "lineno", 0), f"argument '{node.arg}'", node.value)
 
 
 def _rule_assert(state: AnalysisState, node: ast.Assert) -> None:
@@ -967,124 +989,439 @@ class CodeQualityChecker(ast.NodeVisitor):
             restore()
 
 
+def hardcoded_secret_values(filepath: str) -> Dict[int, Set[str]]:
+    """
+    The values behind the hardcoded secrets the AST rules report in a file, by the line of the
+    finding, to look for them elsewhere: they must never be printed or stored. Empty when the
+    file cannot be read or parsed.
+    """
+    try:
+        with open(filepath, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        checker = CodeQualityChecker(filepath)
+        checker.visit(ast.parse(source, filename=filepath))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return {}
+    found: Dict[int, Set[str]] = {}
+    for line, node in checker.state.secrets:
+        # Also as written in the code, where an escape sequence is not the character it stands for.
+        written = (ast.get_source_segment(source, node) or "").lstrip("rRbBuU").strip("\"'")
+        for text in (str(node.value), written):
+            part = distinctive_part(text)
+            if part:
+                found.setdefault(line, set()).add(part)
+    return found
+
+
 # In tests, assert (B101) and sample passwords (B105 to B107) are expected, and the AST engine
 # does not flag them in test files either. So are fixtures that only look risky out of context:
 # fixed paths under /tmp as test data (B108), urlopen() against a local test server (B310),
 # binding to 0.0.0.0 in a container test (B104) and running tools such as git or ffmpeg to set
-# up a scenario (B603, B606, B607). None of it ships, and Bandit's own advice is to exclude tests
-# from these checks.
+# up a scenario (B404, B603, B606, B607). None of it ships, and Bandit's own advice is to exclude
+# tests from these checks.
 _BANDIT_SKIPPED_IN_TESTS = frozenset({"B101", "B104", "B105", "B106", "B107", "B108", "B310",
-                                      "B603", "B606", "B607"})
-# Importing pickle, subprocess or an XML parser is not a risk by itself, and Bandit already
-# checks every use of them (B301, B602 to B607, B313 to B319): the import warning only repeats,
-# once per file, what those report at the line that matters.
-_BANDIT_IMPORT_ONLY = frozenset({"B403", "B404", "B405", "B406", "B407", "B408", "B409"})
+                                      "B404", "B603", "B606", "B607"})
 # Starting a process without a shell (B603 for subprocess, B606 for os.exec* and os.spawn*) is
-# worth a look when the program to run comes from data; when it is fixed in the code there is
-# nothing to check.
+# worth a look when what runs comes from data; when it is fixed in the code there is nothing to
+# check (see _runs_only_fixed_code).
 _BANDIT_PROCESS_WITHOUT_SHELL = frozenset({"B603", "B606"})
 _BANDIT_HARDCODED_PASSWORD = frozenset({"B105", "B106", "B107"})
 
 _SUBPROCESS_FUNCS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
 _OS_EXEC_FUNCS = frozenset({"execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe"})
 _OS_SPAWN_FUNCS = frozenset({"spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"})
-_PATH_WRAPPERS = frozenset({"str", "os.fspath", "Path", "pathlib.Path"})
+
+_ETREE_READERS = frozenset({"parse", "iterparse", "fromstring", "fromstringlist", "XML", "XMLID", "XMLParser",
+                            "XMLPullParser"})
+_PICKLE_READERS = frozenset({"load", "loads", "Unpickler"})
+_DOM_READERS = frozenset({"parse", "parseString"})
+# Importing pickle, subprocess or an XML parser is not a risk by itself, and Bandit checks their
+# use as well: the import warning (B403 to B409) only repeats, once per file, what is reported at
+# the line that matters. But Bandit only knows some functions, and only when they are called:
+# these are the ones that read data or start a process, by import warning and module.
+_BANDIT_IMPORTS: Dict[str, Dict[str, FrozenSet[str]]] = {
+    "B403": {"pickle": _PICKLE_READERS, "cPickle": _PICKLE_READERS,
+             "dill": _PICKLE_READERS | {"load_session", "load_module", "load_module_asdict"},
+             "shelve": frozenset({"open", "Shelf", "BsdDbShelf", "DbfilenameShelf"})},
+    "B404": {"subprocess": _SUBPROCESS_FUNCS | {"getoutput", "getstatusoutput"}},
+    "B405": {"xml.etree.ElementTree": _ETREE_READERS, "xml.etree.cElementTree": _ETREE_READERS},
+    "B406": {"xml.sax": _DOM_READERS | {"make_parser"},
+             "xml.sax.expatreader": frozenset({"create_parser", "ExpatParser"})},
+    "B407": {"xml.dom.expatbuilder": _DOM_READERS | {"parseFragment", "parseFragmentString", "makeBuilder"}},
+    "B408": {"xml.dom.minidom": _DOM_READERS},
+    "B409": {"xml.dom.pulldom": _DOM_READERS},
+}
+# The results that show that Bandit did check a use: B301 for pickle, B602 to B607 for
+# subprocess and B313 to B319 for XML.
+_BANDIT_USES = frozenset({"B301", *(f"B{n}" for n in range(602, 608)), *(f"B{n}" for n in range(313, 320))})
+
+# Calls and methods that only write a path in another way, and those that join their arguments.
+_SAME_PATH_CALLS = frozenset({"str", "os.fspath", "os.path.abspath", "os.path.realpath", "os.path.normpath"})
+_SAME_PATH_METHODS = frozenset({"resolve", "absolute", "as_posix"})
+_JOINING_CALLS = frozenset({"Path", "pathlib.Path", "os.path.join"})
+# Longest text put together from several pieces. Constants can be built from one another, and in a
+# hostile file each could double the one before.
+_MAX_FIXED_TEXT = 4096
 
 
-def _is_fixed_program(node: Optional[ast.AST]) -> bool:
-    """A program named in the code: a string literal or sys.executable, maybe wrapped in str() or Path()."""
-    if isinstance(node, ast.Constant):
-        return isinstance(node.value, str)
-    if isinstance(node, ast.Call) and attr_chain(node.func) in _PATH_WRAPPERS and len(node.args) == 1:
-        return _is_fixed_program(node.args[0])
-    return attr_chain(node) == "sys.executable" if node is not None else False
+# Programs that run code given in their arguments, with the options that take a value: what
+# follows one of those is not the script.
+_SHELL_VALUE_OPTIONS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+_INTERPRETERS: Dict[str, FrozenSet[str]] = {
+    **dict.fromkeys(("sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh"), _SHELL_VALUE_OPTIONS),
+    "python": frozenset({"-W", "-X"}), "pypy": frozenset({"-W", "-X"}),
+    "perl": frozenset({"-I"}), "ruby": frozenset({"-I", "-r", "-C"}), "php": frozenset({"-d", "-c"}),
+    "node": frozenset({"-r", "--require", "--import", "-C"}), "lua": frozenset({"-l"}),
+    **dict.fromkeys(("awk", "gawk", "mawk"), frozenset({"-F", "-v"})),
+}
+# Programs that run one of their arguments, or that hand them all to another shell to read.
+_LAUNCHERS = frozenset({
+    "env", "sudo", "doas", "su", "runuser", "pkexec", "ssh", "xargs", "parallel", "nohup", "nice", "ionice",
+    "timeout", "time", "stdbuf", "setsid", "chroot", "nsenter", "unshare", "strace", "watch", "flock",
+    "systemd-run", "gosu", "su-exec", "setpriv", "chpst", "busybox", "cmd", "powershell", "pwsh",
+})
 
 
-def _program_of(call: ast.Call) -> Tuple[bool, Optional[ast.AST]]:
-    """(is a process call, expression naming the program it runs) for subprocess, os.exec* and os.spawn*."""
+class _ProcessCall(NamedTuple):
+    """The expressions a process is started with. arguments is None when the list is built elsewhere."""
+
+    program: Optional[ast.AST]
+    arguments: Optional[Sequence[ast.AST]]
+
+
+def _bound_names(tree: ast.AST) -> "Counter[str]":
+    """How many times a module gives a value to each name, in any scope."""
+    names: "Counter[str]" = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                names[node.id] += 1
+        elif isinstance(node, ast.alias):
+            names[node.asname or node.name.split(".")[0]] += 1
+        elif isinstance(node, ast.arg):
+            names[node.arg] += 1
+        else:
+            # Functions, classes, 'except ... as name' and the captures of a match statement.
+            names.update(n for n in (getattr(node, "name", None), getattr(node, "rest", None)) if isinstance(n, str))
+    return names
+
+
+class _FixedTexts:
+    """
+    The texts a module fixes in its code: literals, sys.executable (as "python"), the module's
+    own path, and what is built only from them, such as Path(__file__).parent / "tool.py" or a
+    constant of the module with such a value.
+
+    A constant is a name with a value at the top level of the module and no other one anywhere in
+    it. If a function, a loop or an import may give it another value, it is not one.
+    """
+
+    def __init__(self, tree: ast.AST) -> None:
+        self._constants: Dict[str, str] = {"__file__": "__file__"}
+        bound = _bound_names(tree)
+        # In order: a constant can only be built from the ones before it.
+        for stmt in getattr(tree, "body", []):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            text = self.of(stmt.value)
+            if text is not None:
+                self._constants.update((t.id, text) for t in targets if isinstance(t, ast.Name) and bound[t.id] == 1)
+
+    def of(self, node: Optional[ast.AST]) -> Optional[str]:
+        """The text of an expression, or None when it is not fixed in the code."""
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        if isinstance(node, ast.Name):
+            return self._constants.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
+            return self._join("" if isinstance(node.op, ast.Add) else "/", [node.left, node.right])
+        if isinstance(node, ast.JoinedStr):
+            return self._join("", [v.value if isinstance(v, ast.FormattedValue) else v for v in node.values])
+        if isinstance(node, ast.Call):
+            return self._of_call(node)
+        if isinstance(node, ast.Attribute):
+            if attr_chain(node) == "sys.executable":
+                return "python"
+            return self._parent(node.value, 1) if node.attr == "parent" else None
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+            index = node.slice.value if isinstance(node.slice, ast.Constant) else None
+            return self._parent(node.value.value, index + 1) if isinstance(index, int) else None
+        return None
+
+    def _of_call(self, call: ast.Call) -> Optional[str]:
+        chain = attr_chain(call.func)
+        if chain in _SAME_PATH_CALLS and len(call.args) == 1:
+            return self.of(call.args[0])
+        if chain in _JOINING_CALLS:
+            return self._join("/", call.args)
+        if chain == "os.path.dirname" and len(call.args) == 1:
+            return self._parent(call.args[0], 1)
+        if isinstance(call.func, ast.Attribute) and call.func.attr in _SAME_PATH_METHODS and not call.args:
+            return self.of(call.func.value)
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "joinpath":
+            return self._join("/", [call.func.value, *call.args])
+        return None
+
+    def _join(self, separator: str, nodes: Sequence[ast.AST]) -> Optional[str]:
+        pieces: List[str] = []
+        for node in nodes:
+            text = self.of(node)
+            if text is None:
+                return None
+            pieces.append(text)
+        joined = separator.join(pieces)
+        return joined if len(joined) <= _MAX_FIXED_TEXT else None
+
+    def _parent(self, node: ast.AST, levels: int) -> Optional[str]:
+        """The folder that many levels above a path; "" once above what the code says of it."""
+        text = self.of(node)
+        if text is None or levels < 1:
+            return None
+        parts = re.split(r"[/\\]", text)
+        return "/".join(parts[:-levels])
+
+
+def _program_name(program: str) -> str:
+    """'python' for '/usr/bin/python3.11', 'cmd' for 'C:\\Windows\\System32\\CMD.EXE'."""
+    name = re.split(r"[/\\]", program)[-1].lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name.rstrip("0123456789.") or name
+
+
+def _runs_only_fixed_code(call: _ProcessCall, fixed: _FixedTexts) -> bool:
+    """
+    Whether nothing that comes from data can choose what runs. The program must be fixed in the
+    code and, when it runs others or interprets code, so must be what it is told to run: in
+    ["bash", "-c", cmd] the program is fixed, but not the command. What comes after a fixed
+    script is only data for it: ["python", "-m", "pytest", path].
+    """
+    program = fixed.of(call.program)
+    if program is None:
+        return False
+    name = _program_name(program)
+    if name not in _LAUNCHERS and name not in _INTERPRETERS:
+        return True
+    if call.arguments is None:
+        return False
+    texts = [fixed.of(argument) for argument in call.arguments]
+    if name in _LAUNCHERS:
+        return None not in texts
+    is_value = False
+    for text in texts:
+        if text is None:
+            return False
+        if not is_value and not text.startswith(("-", "+")):
+            return True   # the script, or the code after -c: the rest are its arguments
+        is_value = not is_value and text in _INTERPRETERS[name]
+    return True
+
+
+def _elements(node: Optional[ast.AST]) -> Optional[List[ast.expr]]:
+    return node.elts if isinstance(node, (ast.List, ast.Tuple)) else None
+
+
+def _subprocess_call(call: ast.Call, fixed: _FixedTexts) -> _ProcessCall:
+    """subprocess.run(args, bufsize, executable, ...): executable, when given, is the program that runs."""
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    argv = call.args[0] if call.args else keywords.get("args")
+    executable = call.args[2] if len(call.args) > 2 else keywords.get("executable")
+    if isinstance(executable, ast.Constant) and executable.value is None:
+        executable = None
+    parts = _elements(argv)
+    if parts is None:
+        # A string is the program itself; any other expression may be a list built elsewhere.
+        return _ProcessCall(executable or argv, [] if fixed.of(argv) is not None else None)
+    first = parts[0] if parts and not isinstance(parts[0], ast.Starred) else None
+    return _ProcessCall(executable or first, parts[1:])
+
+
+def _process_call(call: ast.Call, fixed: _FixedTexts) -> Optional[_ProcessCall]:
+    """What a subprocess, os.exec* or os.spawn* call runs. None for any other call."""
     chain = attr_chain(call.func)
     owner, _, name = chain.rpartition(".")
     if name in _SUBPROCESS_FUNCS and (not owner or owner.endswith("subprocess")):
-        target = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
-        if isinstance(target, (ast.List, ast.Tuple)):
-            first = target.elts[0] if target.elts else None
-            return True, None if isinstance(first, ast.Starred) else first
-        return True, target
-    if owner in ("", "os") and name in _OS_EXEC_FUNCS:
-        return True, call.args[0] if call.args else None
-    if owner in ("", "os") and name in _OS_SPAWN_FUNCS:
-        return True, call.args[1] if len(call.args) > 1 else None
-    return False, None
+        return _subprocess_call(call, fixed)
+    if owner not in ("", "os") or name not in _OS_EXEC_FUNCS | _OS_SPAWN_FUNCS:
+        return None
+    args = call.args[1:] if name in _OS_SPAWN_FUNCS else call.args   # os.spawn* takes the mode first
+    if not args:
+        return _ProcessCall(None, None)
+    # After the program comes its own name again, in the list (execv) or as an argument (execl).
+    argv = args[1:] if "l" in name[4:] else _elements(args[1]) if len(args) > 1 else None
+    return _ProcessCall(args[0], None if argv is None else argv[1:])
 
 
 def _fixed_program_lines(tree: ast.AST) -> Set[int]:
-    """Lines whose process calls all run a program fixed in the code; Bandit reports a call on its first line."""
+    """Lines whose process calls only run what is fixed in the code; Bandit reports a call on its first line."""
+    fixed = _FixedTexts(tree)
     verdicts: Dict[int, bool] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            is_process, program = _program_of(node)
-            if is_process:
-                verdicts[node.lineno] = verdicts.get(node.lineno, True) and _is_fixed_program(program)
+            call = _process_call(node, fixed)
+            if call is not None:
+                verdicts[node.lineno] = verdicts.get(node.lineno, True) and _runs_only_fixed_code(call, fixed)
     return {line for line, fixed in verdicts.items() if fixed}
 
 
 _BANDIT_PASSWORD_RE = re.compile(r"^Possible hardcoded password: '(.*)'$", re.DOTALL)
 
 
-def _describes_rather_than_holds(issue_text: str, source_line: str) -> bool:
+def _named_strings(tree: ast.AST) -> Dict[str, Set[str]]:
+    """
+    The names each string literal of a module is given to: {text: names}. By assignment, with or
+    without an annotation, as the key of a dict, as an argument or as the default of a parameter.
+    """
+    found: Dict[str, Set[str]] = {}
+
+    def give(name: Optional[str], value: Optional[ast.AST]) -> None:
+        if name and isinstance(value, ast.Constant) and isinstance(value.value, str):
+            found.setdefault(value.value, set()).add(name)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                give(_target_name(target), node.value)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                give(_literal_text(key), value)
+        elif isinstance(node, ast.keyword):
+            give(node.arg, node.value)
+        elif isinstance(node, ast.arguments):
+            positional = [*node.posonlyargs, *node.args]
+            for arg, default in zip(reversed(positional), reversed(node.defaults)):
+                give(arg.arg, default)
+            for arg, kw_default in zip(node.kwonlyargs, node.kw_defaults):
+                give(arg.arg, kw_default)
+    return found
+
+
+def _literal_text(node: Optional[ast.AST]) -> Optional[str]:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _target_name(target: ast.AST) -> Optional[str]:
+    """The name an assignment gives its value to: a variable, an attribute or a literal key (config["token"])."""
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return _literal_text(target.slice) if isinstance(target, ast.Subscript) else None
+
+
+def _describes_rather_than_holds(issue_text: str, named_strings: Dict[str, Set[str]]) -> bool:
     """
     True when Bandit's "hardcoded password" is a description next to a credential-like name, as
-    in '"HASS_TOKEN": "Home Assistant (smart home)"'. The name is read from the source line, so
-    a password-like name keeps the finding, as the secret scan does: a passphrase has spaces.
+    in '"HASS_TOKEN": "Home Assistant (smart home)"'. Every name the file gives that text to
+    must agree, wherever it is, because Bandit reports a default value at the line of the 'def'.
+    A password-like name keeps the finding, as the secret scan does: a passphrase has spaces.
     """
     found = _BANDIT_PASSWORD_RE.match(issue_text)
     if not found:
         return False
     value = found.group(1)
-    named = re.search(r"""([A-Za-z_][\w-]*)["']?\s*[:=]\s*[rRbBuU]{0,2}["']""" + re.escape(value) + "[\"']",
-                      source_line)
-    return named is not None and looks_like_prose(value, named.group(1))
+    names = named_strings.get(value, set())
+    return bool(names) and all(looks_like_prose(value, name) for name in names)
 
 
-class _SourceCache:
-    """Lines and fixed-program lines of the files a Bandit report mentions, read once each."""
-
-    def __init__(self) -> None:
-        self._lines: Dict[str, List[str]] = {}
-        self._fixed: Dict[str, Set[int]] = {}
-
-    def lines(self, path: str) -> List[str]:
-        if path not in self._lines:
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    self._lines[path] = fh.read().splitlines()
-            except (OSError, UnicodeDecodeError):
-                self._lines[path] = []
-        return self._lines[path]
-
-    def line(self, path: str, number: int) -> str:
-        lines = self.lines(path)
-        return lines[number - 1] if 0 < number <= len(lines) else ""
-
-    def fixed_program_lines(self, path: str) -> Set[int]:
-        if path not in self._fixed:
-            try:
-                self._fixed[path] = _fixed_program_lines(ast.parse("\n".join(self.lines(path)), filename=path))
-            except (SyntaxError, ValueError, RecursionError):
-                self._fixed[path] = set()
-        return self._fixed[path]
+def _names_used(tree: ast.AST) -> Iterator[Tuple[int, str]]:
+    """
+    (line, dotted name) of what the code uses, whether it is called or not: 'pickle.loads' in
+    map(pickle.loads, rows). Annotations and isinstance() are left out: they only name types.
+    """
+    pending: List[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Name, ast.Attribute)) and attr_chain(node):
+            if isinstance(node.ctx, ast.Load):
+                yield node.lineno, attr_chain(node)
+        elif isinstance(node, ast.Call) and attr_chain(node.func) in ("isinstance", "issubclass"):
+            pending.extend(node.args[:1])
+        else:
+            for name, value in ast.iter_fields(node):
+                if name not in ("annotation", "returns"):
+                    pending.extend(v for v in (value if isinstance(value, list) else [value]) if isinstance(v, ast.AST))
 
 
-def _keeps_bandit_item(item: Dict[str, Any], path: str, sources: _SourceCache) -> bool:
+def _element_tree_reads(tree: ast.AST, imports: ImportMap) -> Set[int]:
+    """
+    Lines where an ElementTree object reads a file: ElementTree(file=path), or a parse() method
+    in a module that creates such objects. ElementTree(root), used to write one, reads nothing.
+    """
+    created: Set[int] = set()
+    parsed: Set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        chain = attr_chain(node.func)
+        if imports.resolve(chain).startswith("xml.etree.") and chain.split(".")[-1] == "ElementTree":
+            created.add(node.lineno)
+            if len(node.args) > 1 or _has_keyword(node, "file"):
+                parsed.add(node.lineno)
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "parse" and imports.resolve(chain) == chain:
+            parsed.add(node.lineno)
+    return parsed if created else set()
+
+
+def _unchecked_imports(tree: ast.AST, checked: Set[int]) -> Set[str]:
+    """
+    The import warnings (B403 to B409) that say something new: the file uses a function that
+    reads data or starts a process, or passes the module itself around, outside of the checked
+    lines, where Bandit has already reported a use.
+    """
+    imports = ImportMap.from_tree(tree)
+    used = [(line, imports.resolve(chain)) for line, chain in _names_used(tree)
+            if chain.split(".")[0] in imports.names or chain.split(".")[0] in imports.modules]
+    unchecked: Set[str] = set()
+    for code, modules in _BANDIT_IMPORTS.items():
+        risky = {f"{module}.{name}" for module, names in modules.items() for name in names} | set(modules)
+        if imports.star & set(modules) or any(name in risky and line not in checked for line, name in used):
+            unchecked.add(code)
+    if _element_tree_reads(tree, imports) - checked:
+        unchecked.add("B405")
+    return unchecked
+
+
+class _Source:
+    """
+    What the filters need to know about a file mentioned in a Bandit report. When it does not
+    parse, nothing is known and every result is kept.
+
+    used_lines: where Bandit reports a use of pickle, subprocess or an XML parser.
+    """
+
+    def __init__(self, path: str, used_lines: Set[int]) -> None:
+        self.fixed_program_lines: Set[int] = set()
+        self.named_strings: Dict[str, Set[str]] = {}
+        self.unchecked_imports: Set[str] = set(_BANDIT_IMPORTS)
+        try:
+            # In bytes, as Bandit does: the parser then finds out the encoding and splits the
+            # lines, so that the numbers of both are the same.
+            with open(path, "rb") as fh:
+                content = fh.read()
+            tree = ast.parse(content, filename=path)
+            # A use silenced with "# nosec" has been reviewed: the import must not bring it back.
+            lines = re.split(rb"\r\n|\r|\n", content)
+            reviewed = {number for number, line in enumerate(lines, 1) if b"nosec" in line}
+            self.fixed_program_lines = _fixed_program_lines(tree)
+            self.named_strings = _named_strings(tree)
+            self.unchecked_imports = _unchecked_imports(tree, used_lines | reviewed)
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            pass
+
+
+def _keeps_bandit_item(item: Dict[str, Any], path: str, source: _Source) -> bool:
     """Whether a Bandit result says something the rest of the analysis does not; see the sets above."""
     test_id = item.get("test_id")
-    if test_id in _BANDIT_IMPORT_ONLY or (is_test_file(path) and test_id in _BANDIT_SKIPPED_IN_TESTS):
+    if is_test_file(path) and test_id in _BANDIT_SKIPPED_IN_TESTS:
         return False
-    line = int(item.get("line_number") or 0)
+    if test_id in _BANDIT_IMPORTS:
+        return test_id in source.unchecked_imports
     if test_id in _BANDIT_PROCESS_WITHOUT_SHELL:
-        return line not in sources.fixed_program_lines(path)
+        return int(item.get("line_number") or 0) not in source.fixed_program_lines
     if test_id in _BANDIT_HARDCODED_PASSWORD:
-        return not _describes_rather_than_holds(str(item.get("issue_text") or ""), sources.line(path, line))
+        return not _describes_rather_than_holds(str(item.get("issue_text") or ""), source.named_strings)
     return True
 
 
@@ -1118,13 +1455,16 @@ def _bandit_issues_by_file(data: Dict[str, Any], chunk: List[str]) -> Dict[str, 
     """
     real_to_orig = {os.path.realpath(fp): fp for fp in chunk}
     grouped: Dict[str, List[Issue]] = {fp: [] for fp in chunk}
-    sources = _SourceCache()
+    items: Dict[str, List[Dict[str, Any]]] = {}
     for item in data.get("results", []):
         fname = item.get("filename")
         orig_fp = real_to_orig.get(os.path.realpath(fname)) if fname else None
-        if orig_fp is None or not _keeps_bandit_item(item, orig_fp, sources):
-            continue
-        grouped[orig_fp].append(StaticCodeAnalyzer._bandit_item_to_issue(item))
+        if orig_fp is not None:
+            items.setdefault(orig_fp, []).append(item)
+    for path, results in items.items():
+        source = _Source(path, {int(r.get("line_number") or 0) for r in results if r.get("test_id") in _BANDIT_USES})
+        grouped[path] = [StaticCodeAnalyzer._bandit_item_to_issue(r) for r in results
+                         if _keeps_bandit_item(r, path, source)]
     return grouped
 
 

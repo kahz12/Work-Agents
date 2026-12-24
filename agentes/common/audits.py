@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from .findings import SILENT_LEVELS, Finding, normalize_level, severity_rank
 
@@ -294,9 +294,9 @@ def sast(files: Iterable[str], *, prefer_bandit: bool = True) -> List[Finding]:
 
 # Rule of a secret found in a file git ignores and has never committed (see mark_local_secrets).
 LOCAL_FILE_RULE = "SECRET-LOCAL"
-_LOCAL_SECRET_NOTE = (" The file is ignored by git and has never been committed, so the value stays on this "
-                      "machine: keep the file out of backups and shared folders, or read the value from an "
-                      "environment variable.")
+_LOCAL_SECRET_NOTE = (" The file is ignored by git and has never been committed, and the value is not in the "
+                      "history either, so it has not reached the repository: keep the file out of builds, "
+                      "backups and shared folders, or read the value from an environment variable.")
 
 
 def is_failing_secret(finding: Finding) -> bool:
@@ -304,21 +304,48 @@ def is_failing_secret(finding: Finding) -> bool:
     return finding.rule_id != LOCAL_FILE_RULE
 
 
-def mark_local_secrets(findings: List[Finding]) -> List[Finding]:
-    """
-    Downgrade to LOW, under LOCAL_FILE_RULE, the secrets found in files that git ignores and
-    has never committed. They are reported so they can be reviewed, without failing the audit.
-    Everything else, scan errors included, is returned unchanged.
-    """
-    from .git_status import local_only
+def _is_hardcoded_secret(finding: Finding) -> bool:
+    """A secret reported by the AST rules, which look at the same code as the secret scan."""
+    return finding.rule_id.startswith("SAST-") and finding.message.startswith("Possible hardcoded secret")
 
-    candidates = {f.file for f in findings if f.rule_id == "SECRET"}
-    local = local_only(sorted(candidates)) if candidates else set()
+
+def mark_local_secrets(findings: List[Finding], target: Optional[str] = None) -> List[Finding]:
+    """
+    Downgrade to LOW the secrets found in files that git ignores and has never committed,
+    unless the value itself is in the history: committed under another file name, or in the
+    code it was later moved out of. They are reported so they can be reviewed, without failing
+    the audit. Those of the secret scan go under LOCAL_FILE_RULE; those of the static analysis
+    stay among its rules. Everything else, scan errors included, is returned unchanged.
+
+    target: what the user asked to audit. If git ignores it, nothing is downgraded.
+    """
+    from ..defensive.config_manager import ConfigManager
+    from ..quality.static_checker import hardcoded_secret_values
+    from .git_status import local_only, published_values
+
+    readers: Dict[bool, Callable[[str], Dict[int, Set[str]]]] = {
+        False: ConfigManager.secret_values, True: hardcoded_secret_values}
+    secrets = [f for f in findings if f.rule_id == "SECRET" or _is_hardcoded_secret(f)]
+    local = local_only(sorted({f.file for f in secrets}), target=target) if secrets else set()
     if not local:
         return findings
-    return [Finding(f.file, f.line, "LOW", f.message + _LOCAL_SECRET_NOTE, LOCAL_FILE_RULE)
-            if f.rule_id == "SECRET" and f.file in local else f
-            for f in findings]
+    values = {(path, by_ast): readers[by_ast](path)
+              for path, by_ast in {(f.file, _is_hardcoded_secret(f)) for f in secrets} if path in local}
+    held: Dict[str, Set[str]] = {path: set() for path in sorted(local)}
+    for (path, _), by_line in values.items():
+        held[path].update(*by_line.values())
+    published = published_values(held, ConfigManager.shows_secret)
+
+    def mark(f: Finding) -> Finding:
+        by_ast = _is_hardcoded_secret(f)
+        if f.file not in local or not (by_ast or f.rule_id == "SECRET"):
+            return f
+        found = values[f.file, by_ast].get(f.line, set())
+        if not found or found & published[f.file]:
+            return f
+        return Finding(f.file, f.line, "LOW", f.message + _LOCAL_SECRET_NOTE, "SAST-LOW" if by_ast else LOCAL_FILE_RULE)
+
+    return [mark(f) for f in findings]
 
 
 def scan_secrets(path: str) -> List[Finding]:
