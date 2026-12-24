@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from typing import (
     Any,
@@ -1430,15 +1431,22 @@ def _run_bandit(command: List[str], chunk: List[str]) -> Optional[Dict[str, Any]
     Bandit's JSON report for a chunk of files, or None when it could not be obtained: Bandit
     did not finish within 60 seconds, could not be started, or printed nothing or something
     other than a JSON object. Files in that chunk are then covered by the AST engine alone.
+
+    The audited project is untrusted and is often the current directory, which `python -m` puts
+    first on sys.path: a bandit.py, yaml.py or json.py of the project would run instead of the
+    real module. Bandit therefore starts in an empty directory, with absolute paths. Isolated
+    mode (-I) would do too, but it hides a Bandit installed with `pip install --user`.
     """
     try:
-        # "--" ends option parsing so a relative path beginning with "-" is never read as a flag.
-        proc = subprocess.run(
-            [*command, "-f", "json", "-q", "--", *chunk],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        with tempfile.TemporaryDirectory(prefix="agentes-bandit-") as empty_dir:
+            # "--" ends option parsing so a path beginning with "-" is never read as a flag.
+            proc = subprocess.run(
+                [*command, "-f", "json", "-q", "--", *map(os.path.abspath, chunk)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=empty_dir,
+            )
         raw = proc.stdout.strip()
         data = json.loads(raw) if raw else None
     except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError, ValueError):

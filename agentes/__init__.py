@@ -7,6 +7,6 @@ agentes.common and the command-line interface in agentes.cli.
 
 # Single source of truth for the version: pyproject.toml reads it from here, and a test
 # checks that pyproject.toml does not hardcode it.
-__version__ = "3.2.3"
+__version__ = "3.2.4"
 
 __all__ = ["__version__"]

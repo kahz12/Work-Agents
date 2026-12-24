@@ -121,7 +121,7 @@ red; `--no-color` o `NO_COLOR` para desactivar el color.
 ## Integración continua
 
 ```yaml
-- run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
+- run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.4"
 - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
 - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
   if: always()
@@ -173,6 +173,11 @@ comprobación de tipos (mypy, con `pip install mypy types-PyYAML`), la suite de 
 3.9 a 3.13 con una cobertura mínima del 95 %, una autoauditoría del repositorio contra su propia
 línea base y una comprobación del wheel instalado en un entorno limpio. La versión se define
 solo en `agentes/__init__.py`.
+
+## Seguridad
+
+Para informar de una vulnerabilidad en privado, y para saber cómo auditar proyectos en los que no
+confías, consulta [`SECURITY.md`](SECURITY.md) (en inglés).
 
 ## Licencia
 

@@ -2,7 +2,7 @@
 
 **Español** | [English](user-guide.md)
 
-Esta guía describe Work-Agents 3.2.3 de principio a fin: instalación, cada comando con todas sus
+Esta guía describe Work-Agents 3.2.4 de principio a fin: instalación, cada comando con todas sus
 opciones, las reglas que aplica cada auditor, el formato de los informes, la integración
 continua y el uso de los agentes como biblioteca de Python. Para una visión general, consulta
 el [README](../README.es.md).
@@ -146,7 +146,7 @@ agentes doctor
 `doctor` muestra qué componentes están instalados y cuáles faltan:
 
 ```text
-AGENTES v3.2.3 diagnostics
+AGENTES v3.2.4 diagnostics
 ==========================
 
   Component    Status    Detail
@@ -2191,7 +2191,7 @@ regla, su archivo relativo a la raíz y su mensaje sin números de línea. Por e
 ```json
 {
   "schema": "agentes.baseline.v1",
-  "generated_by": "agentes 3.2.3",
+  "generated_by": "agentes 3.2.4",
   "note": "Reviewed and accepted findings. Regenerate with: agentes pipeline . --write-baseline <file>",
   "entries": [
     {
@@ -2286,7 +2286,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
+      - run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.4"
       - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
       - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         if: always()
@@ -2301,7 +2301,7 @@ jobs:
 
 - `if: always()` sube el informe aunque el paso anterior falle por los hallazgos.
 - Los hallazgos aparecen en la pestaña Security y como anotaciones en los pull requests.
-- Para instalar Bandit, usa `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git@v3.2.3"`.
+- Para instalar Bandit, usa `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git@v3.2.4"`.
   Si generas la línea base con un motor, úsalo también en el CI (este repositorio usa
   `--no-bandit` en ambos casos), porque Bandit y el motor AST no producen exactamente los mismos
   hallazgos.
@@ -2312,7 +2312,7 @@ jobs:
 auditoria:
   image: python:3.12-slim
   script:
-    - pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
+    - pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.4"
     - agentes pipeline . -o reports --baseline .agentes-baseline.json
   artifacts:
     when: always
@@ -2346,7 +2346,7 @@ Hazlo ejecutable con `chmod +x .git/hooks/pre-commit`.
 ## Uso como biblioteca
 
 Los agentes son paquetes de Python que puedes importar. La interfaz principal es el CLI; esta
-sección muestra las clases más útiles. Todos los ejemplos están probados con la versión 3.2.3.
+sección muestra las clases más útiles. Todos los ejemplos están probados con la versión 3.2.4.
 
 ### Ejecutar el pipeline
 

@@ -2,7 +2,7 @@
 
 [Español](guia-de-usuario.md) | **English**
 
-This guide covers Work-Agents 3.2.3 end to end: installation, every command with all of its
+This guide covers Work-Agents 3.2.4 end to end: installation, every command with all of its
 options, the rules each auditor applies, the report formats, continuous integration and using
 the agents as a Python library. For an overview, see the [README](../README.md).
 
@@ -139,7 +139,7 @@ agentes doctor
 `doctor` shows which components are installed and which are missing:
 
 ```text
-AGENTES v3.2.3 diagnostics
+AGENTES v3.2.4 diagnostics
 ==========================
 
   Component    Status    Detail
@@ -2125,7 +2125,7 @@ its file relative to the root and its message with line numbers removed. Therefo
 ```json
 {
   "schema": "agentes.baseline.v1",
-  "generated_by": "agentes 3.2.3",
+  "generated_by": "agentes 3.2.4",
   "note": "Reviewed and accepted findings. Regenerate with: agentes pipeline . --write-baseline <file>",
   "entries": [
     {
@@ -2219,7 +2219,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
+      - run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.4"
       - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
       - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         if: always()
@@ -2235,7 +2235,7 @@ jobs:
 - `if: always()` uploads the report even when the previous step fails because of findings.
 - Findings appear in the Security tab and as annotations on pull requests.
 - To install Bandit, use
-  `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git@v3.2.3"`. Whatever
+  `pip install "agentes-devsecops[sast] @ git+https://github.com/kahz12/Work-Agents.git@v3.2.4"`. Whatever
   engine you used to generate the baseline, use it in CI as well (this repository uses
   `--no-bandit` in both), because Bandit and the AST engine do not produce exactly the same
   findings.
@@ -2246,7 +2246,7 @@ jobs:
 audit:
   image: python:3.12-slim
   script:
-    - pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
+    - pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.4"
     - agentes pipeline . -o reports --baseline .agentes-baseline.json
   artifacts:
     when: always
@@ -2280,7 +2280,7 @@ Make it executable with `chmod +x .git/hooks/pre-commit`.
 ## Library usage
 
 The agents are Python packages you can import. The main interface is the CLI; this section shows
-the most useful classes. Every example was tested with version 3.2.3.
+the most useful classes. Every example was tested with version 3.2.4.
 
 ### Running the pipeline
 

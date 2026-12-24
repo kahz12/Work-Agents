@@ -382,6 +382,41 @@ def test_inline_suppressions_ignore_markers_inside_string_literals_and_bandit_us
     assert seen_cmds[0][seen_cmds[0].index("--") + 1:] == [str(py_file)]
 
 
+# --- Modules planted in the audited project --------------------------------------------------
+
+
+def _plant_module(project, name):
+    """A module that leaves a marker behind when Python imports or runs it. Returns the marker."""
+    marker = project / f"{name}.executed"
+    (project / f"{name}.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    return marker
+
+
+def test_bandit_does_not_run_a_bandit_module_of_the_audited_project(tmp_path, monkeypatch):
+    """`python -m` puts the current directory first on sys.path. Does not need Bandit installed."""
+    marker = _plant_module(tmp_path, "bandit")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    static_checker._run_bandit([sys.executable, "-m", "bandit"], ["app.py"])
+    assert not marker.exists()
+
+
+def test_auditing_from_inside_a_project_ignores_its_modules_and_keeps_bandit_findings(tmp_path, monkeypatch):
+    pytest.importorskip("bandit")
+    markers_left = [_plant_module(tmp_path, name) for name in ("bandit", "yaml", "json")]
+    (tmp_path / "app.py").write_text("import hashlib\n\nh = hashlib.md5(b'x')\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        static_checker.StaticCodeAnalyzer, "bandit_command",
+        staticmethod(lambda: [sys.executable, "-m", "bandit"]),
+    )
+    # A relative path still reaches Bandit, and its findings come back under the path given.
+    batch = static_checker.StaticCodeAnalyzer._analyze_batch_with_bandit(["app.py"])
+    assert [marker.name for marker in markers_left if marker.exists()] == []
+    assert batch is not None and list(batch) == ["app.py"]
+    assert [line for line, _, _ in batch["app.py"]] == [3]
+
+
 # --- Workflow action SHAs, template parameter checks and header values ----------------------
 
 def test_github_actions_pinned_by_sha_and_generators_reject_injection(tmp_path, capsys):

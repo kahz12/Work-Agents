@@ -115,7 +115,7 @@ network; `--no-color` or `NO_COLOR` to disable color.
 ## Continuous integration
 
 ```yaml
-- run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.3"
+- run: pip install "git+https://github.com/kahz12/Work-Agents.git@v3.2.4"
 - run: agentes pipeline . -o reports --baseline .agentes-baseline.json
 - uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
   if: always()
@@ -167,6 +167,11 @@ Tests need no network access. [CI](.github/workflows/ci.yml) runs lint (ruff), t
 (mypy, with `pip install mypy types-PyYAML`), the test suite on Python 3.9 to 3.13 with a
 minimum coverage of 95 %, a self-audit of the repository against its own baseline and a check of
 the wheel installed in a clean environment. The version is defined only in `agentes/__init__.py`.
+
+## Security
+
+To report a vulnerability privately, and for advice on auditing projects you do not trust, see
+[`SECURITY.md`](SECURITY.md).
 
 ## License
 
